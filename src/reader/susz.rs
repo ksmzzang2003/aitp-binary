@@ -151,10 +151,17 @@ thread_local! {
         const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
 
-/// A proof block with every field in 32 bits: 32 B/entry against the
-/// 56 B of `(Name, BlockRef)`, whose `u64` offset/length/exprs and
-/// duplicated name id are mostly padding on real inputs (mathlib.susz:
-/// 451,917 blocks, 25.3 MB -> 14.5 MB resident for the whole run).
+/// A proof block with every field in 32 bits and the frontier triple
+/// bit-packed into 64 bits: 28 B/entry against the 56 B of
+/// `(Name, BlockRef)`, whose `u64` offset/length/exprs and duplicated
+/// name id are mostly padding on real inputs (mathlib.susz: 451,917
+/// blocks, 25.3 MB -> 12.7 MB resident for the whole run). The frontier
+/// counts are prefix lengths of the name/level/expr frontier tables, so
+/// their maxima are the table lengths (mathlib: 1,401,162 / 14,657 /
+/// 5,653,803, i.e. 21+14+23 = 58 bits); the per-table bit widths are
+/// chosen from the actual maxima at pack time and the crate layout is
+/// kept when they do not fit in 64 bits. The packed word is stored as
+/// two `u32`s so the entry stays 4-byte aligned at 28 B.
 #[derive(Clone, Copy)]
 struct PackedBlock {
     name: Name,
@@ -162,24 +169,46 @@ struct PackedBlock {
     offset: u32,
     length: u32,
     exprs: u32,
-    frontier: [u32; 3],
+    frontier: [u32; 2],
 }
 
-const _: () = assert!(std::mem::size_of::<PackedBlock>() == 32);
+const _: () = assert!(std::mem::size_of::<PackedBlock>() == 28);
 
 impl PackedBlock {
-    fn pack(name: Name, block: BlockRef) -> Option<Self> {
+    fn pack(name: Name, block: BlockRef, widths: [u8; 3]) -> Option<Self> {
+        let mut packed = 0u64;
+        let mut shift = 0u32;
+        for k in 0..3 {
+            let value = u64::from(block.frontier[k]);
+            if value >= (1u64 << widths[k]) {
+                return None;
+            }
+            packed |= value << shift;
+            shift += u32::from(widths[k]);
+        }
         Some(Self {
             name,
             decl: block.decl,
             offset: u32::try_from(block.offset).ok()?,
             length: u32::try_from(block.length).ok()?,
             exprs: u32::try_from(block.exprs).ok()?,
-            frontier: block.frontier,
+            frontier: [packed as u32, (packed >> 32) as u32],
         })
     }
 
-    fn unpack(self) -> BlockRef {
+    fn unpack(self, widths: [u8; 3]) -> BlockRef {
+        let packed = u64::from(self.frontier[0]) | (u64::from(self.frontier[1]) << 32);
+        let mut frontier = [0u32; 3];
+        let mut shift = 0u32;
+        for k in 0..3 {
+            let mask = if widths[k] >= 32 {
+                u64::from(u32::MAX)
+            } else {
+                (1u64 << widths[k]) - 1
+            };
+            frontier[k] = ((packed >> shift) & mask) as u32;
+            shift += u32::from(widths[k]);
+        }
         BlockRef {
             decl: self.decl,
             // The susz name id is not the interned `Name`; nothing reads
@@ -189,15 +218,19 @@ impl PackedBlock {
             offset: u64::from(self.offset),
             length: u64::from(self.length),
             exprs: u64::from(self.exprs),
-            frontier: self.frontier,
+            frontier,
         }
     }
 }
 
 /// Proof blocks sorted by name, packed when every field fits in 32 bits
-/// and in the crate's own layout otherwise (inputs past 4 GiB).
+/// and the frontier triple in 64, and in the crate's own layout
+/// otherwise (inputs past 4 GiB).
 enum Blocks {
-    Packed(Vec<PackedBlock>),
+    Packed {
+        blocks: Vec<PackedBlock>,
+        widths: [u8; 3],
+    },
     Full(Vec<(Name, BlockRef)>),
 }
 
@@ -249,13 +282,25 @@ impl SuszProofContext {
     fn sorted_blocks(map: HashMap<Name, BlockRef>) -> Blocks {
         let mut v: Vec<(Name, BlockRef)> = map.into_iter().collect();
         v.sort_unstable_by_key(|&(name, _)| name.raw());
-        if v.iter().all(|&(name, block)| PackedBlock::pack(name, block).is_some()) {
+        let mut widths = [0u8; 3];
+        for &(_, block) in &v {
+            for k in 0..3 {
+                widths[k] = widths[k].max((32 - block.frontier[k].leading_zeros()) as u8);
+            }
+        }
+        if widths.iter().map(|&w| u32::from(w)).sum::<u32>() <= 64
+            && v.iter()
+                .all(|&(name, block)| PackedBlock::pack(name, block, widths).is_some())
+        {
             let mut packed: Vec<PackedBlock> = v
                 .into_iter()
-                .map(|(name, block)| PackedBlock::pack(name, block).unwrap())
+                .map(|(name, block)| PackedBlock::pack(name, block, widths).unwrap())
                 .collect();
             packed.shrink_to_fit();
-            Blocks::Packed(packed)
+            Blocks::Packed {
+                blocks: packed,
+                widths,
+            }
         } else {
             v.shrink_to_fit();
             Blocks::Full(v)
@@ -266,10 +311,10 @@ impl SuszProofContext {
     pub(crate) fn block_for(&self, name: &Name) -> Option<BlockRef> {
         let target = name.raw();
         match &self.blocks {
-            Blocks::Packed(blocks) => blocks
+            Blocks::Packed { blocks, widths } => blocks
                 .binary_search_by_key(&target, |block| block.name.raw())
                 .ok()
-                .map(|idx| blocks[idx].unpack()),
+                .map(|idx| blocks[idx].unpack(*widths)),
             Blocks::Full(blocks) => blocks
                 .binary_search_by_key(&target, |&(n, _)| n.raw())
                 .ok()
@@ -5497,6 +5542,48 @@ mod tests {
     }
 
     #[test]
+    fn packed_block_frontier_roundtrip() {
+        // mathlib.susz frontier maxima need 21+14+23 = 58 bits.
+        let widths = [21u8, 14, 23];
+        for frontier in [
+            [0, 0, 0],
+            [1_401_162, 14_657, 5_653_803],
+            [(1 << 21) - 1, (1 << 14) - 1, (1 << 23) - 1],
+            [1, 0, (1 << 23) - 1],
+        ] {
+            let block = BlockRef {
+                decl: 702_039,
+                name: 9,
+                offset: 637_266_199,
+                length: 393_413,
+                exprs: 91_333,
+                frontier,
+            };
+            let packed = PackedBlock::pack(Name::from_raw(719_173), block, widths)
+                .expect("fits widths");
+            let back = packed.unpack(widths);
+            assert_eq!(back.decl, block.decl);
+            assert_eq!(back.offset, block.offset);
+            assert_eq!(back.length, block.length);
+            assert_eq!(back.exprs, block.exprs);
+            assert_eq!(back.frontier, frontier);
+        }
+        // A frontier past its width, or a field past 32 bits, declines.
+        let mut block = BlockRef {
+            decl: 0,
+            name: 0,
+            offset: 0,
+            length: 0,
+            exprs: 0,
+            frontier: [1 << 21, 0, 0],
+        };
+        assert!(PackedBlock::pack(Name::from_raw(1), block, widths).is_none());
+        block.frontier = [0, 0, 0];
+        block.offset = u64::from(u32::MAX) + 1;
+        assert!(PackedBlock::pack(Name::from_raw(1), block, widths).is_none());
+    }
+
+    #[test]
     fn susz_fast_path_checks_packed_export() {
         let ndjson = "\
 {\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n\
@@ -5576,7 +5663,7 @@ impl SuszProofContext {
             "names":info(&self.names),
             "levels":info(&self.levels),
             "blocks":match &self.blocks {
-                Blocks::Packed(blocks) => info(blocks),
+                Blocks::Packed { blocks, .. } => info(blocks),
                 Blocks::Full(blocks) => info(blocks),
             },
         })
