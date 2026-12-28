@@ -874,7 +874,10 @@ impl Kernel {
             }
             if let Some(n) = self.h_reduce_nat(v)? {
                 v = n;
-                break;
+                if self.h_native_terminal(v) {
+                    break;
+                }
+                continue;
             }
             if let App(f, s, 2) = self.h_node(v)
                 && let Const(n, ls) = self.h_node(f)
@@ -907,6 +910,18 @@ impl Kernel {
         self.h_finish();
         self.h_set_wh(t, v);
         Ok(Some(v))
+    }
+
+    /// Whether a native reduction result is a weak-head normal form
+    /// (a `Nat` literal or a `Bool` constructor), as opposed to a folded
+    /// `BitVec`/`UIntN` `ofNat` application that still needs delta
+    /// unfolding to expose its constructor.
+    fn h_native_terminal(&self, v: V) -> bool {
+        let names = self.hc_names();
+        matches!(self.h_node(v), Nat(_))
+            || matches!(self.h_node(v), Const(k, _) if k == names.yes || k == names.no)
+            || matches!(self.h_node(self.h_head(v)), Const(k, _)
+                if self.fast_const(k).is_some_and(|fc| fc.flags & FLAG_HAS_VALUE == 0))
     }
 
     // -----------------------------------------------------------------------
@@ -1007,6 +1022,9 @@ impl Kernel {
                 _ => NatLit::from_big(y.to_biguint() + 1u32),
             };
             return Ok(Some(self.h_v(Nat(r))));
+        }
+        if let Some(r) = self.h_reduce_bv(v, n, len)? {
+            return Ok(Some(r));
         }
         if len != 2 || ((names.nat_op_bloom >> (n.raw() & 63)) & 1) == 0 {
             return Ok(None);

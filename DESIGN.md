@@ -86,5 +86,13 @@ Arena 입력은 NDJSON 파일 그대로다. 세 가지 중 선택:
   참조를 remap한다. 검사 시 persistent 구간만 상주, proof 구간은
   기존 스케줄러 윈도우 eviction으로 스트리밍. init/std t4 RSS가
   NDJSON compact 경로와 동등해짐: init 189→156MiB, std 270→208MiB)
-- S3: BitVec/UInt 네이티브 연산 + 섀도 검증
+- S3: BitVec/UInt 네이티브 연산 + 섀도 검증 (완료: 후보 71개 중 68개가
+  eigen 변수 정의방정식 검증 통과 — BitVec add/sub/mul/udiv/umod/and/or/
+  xor/not/neg/shiftLeft/ushiftRight/ult/ule/ofNat/toNat, UInt8~64
+  add/sub/mul/div/mod/land/lor/xor/complement/neg/shiftLeft/shiftRight/
+  ofNat/toNat. slt/sle/sshiftRight는 후보 방정식이 성립하지 않아 기존
+  경로 유지(only-accept). 결과는 ofNat 폴딩 후 ctor 형태로 반환.
+  섀도(AITP_BV_SHADOW=1) init 458건/std 625건 mismatch 0, Arena small
+  491 전건 정답. init/std wall/RSS A/B는 중립(가속 건수 적음).
+  AITP_BV=0으로 비활성화 가능)
 - S4: 게이트 전체 + PR

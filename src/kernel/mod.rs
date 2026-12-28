@@ -1,3 +1,4 @@
+pub(crate) mod bitvec;
 mod defeq;
 mod diagnostics;
 mod eval;
@@ -102,6 +103,8 @@ pub(super) struct FastConst {
     pub params: Params,
     pub flags: u8,
     pub native_op: Option<natural::NatOp>,
+    /// Verified `BitVec`/`UIntN` operation code (`bitvec::bv_code`), 0 = none.
+    pub bv_op: u8,
     /// If non-zero: `value` is a structure projection wrapper
     /// `λ p_0..p_{k-1} => Proj(S, _, #0)` with `proj_arg = k` (1-based).
     pub proj_arg: u8,
@@ -128,6 +131,7 @@ impl FastConst {
         params: Params::EMPTY,
         flags: 0,
         native_op: None,
+        bv_op: 0,
         proj_arg: 0,
         branch_arg: 0,
         branch_arity: 0,
@@ -157,6 +161,9 @@ pub struct Seed {
     partial_constants: Arc<HashSet<Name>>,
     canonical_nat: bool,
     verified_nat_ops: u32,
+    bv_bloom: [[u64; 32]; 2],
+    bv_variants: [[u8; 32]; 5],
+    bv_ofnat_mask: u8,
     format_v32: bool,
     fuel_limit: Option<usize>,
     susz_ctx: Option<Arc<crate::reader::susz::SuszProofContext>>,
@@ -309,6 +316,11 @@ pub struct Kernel {
     /// built-ins (bits 16..18) whose definitions have been verified against
     /// Lean's defining equations before enabling native reduction.
     verified_nat_ops: u32,
+    /// Verified `BitVec`/`UIntN` operations: Bloom filter over their names,
+    /// per-operation variant bits, and the families whose `ofNat` verified.
+    bv_bloom: [[u64; 32]; 2],
+    bv_variants: [[u8; 32]; 5],
+    bv_ofnat_mask: u8,
     native_cache: HashMap<ExprId, ExprId>,
     fuel_limit: Option<usize>,
     locals: Vec<(ExprId, Option<ExprId>)>,
@@ -749,6 +761,7 @@ impl Kernel {
             params,
             flags: 0,
             native_op: None,
+            bv_op: 0,
             proj_arg: 0,
             branch_arg: 0,
             branch_arity: 0,
@@ -889,6 +902,7 @@ impl Kernel {
             params,
             flags,
             native_op,
+            bv_op: 0,
             proj_arg: 0,
             branch_arg: 0,
             branch_arity: 0,
@@ -1243,6 +1257,7 @@ impl Kernel {
                 params,
                 flags: 0,
                 native_op: None,
+            bv_op: 0,
                 proj_arg: 0,
                 branch_arg: 0,
                 branch_arity: 0,
@@ -1486,6 +1501,7 @@ impl Kernel {
         if idx >= self.local_fast.len() {
             self.local_fast.resize(idx + 1, FastConst::EMPTY);
         }
+        let bv_op = self.local_fast[idx].bv_op;
         self.local_fast[idx] = FastConst {
             height: self.heights.get(&name).unwrap_or(0),
             ty: Some(constant.ty),
@@ -1494,6 +1510,7 @@ impl Kernel {
             params: constant.params,
             flags,
             native_op,
+            bv_op,
             proj_arg,
             branch_arg,
             branch_arity,
@@ -1543,6 +1560,7 @@ impl Kernel {
             }
             _ => {}
         }
+        self.maybe_verify_bv(name);
     }
 
     /// Classify a safe constant's return sort and proof-irrelevance class from
@@ -2463,6 +2481,23 @@ impl Kernel {
                 "s3:Nats9:shiftLeft",
                 "s3:Nats10:shiftRight",
                 "s3:Nats4:pred",
+                // BitVec/UInt native ops construct `ofNat` applications and
+                // projection chains by name after pruning.
+                "s6:BitVec",
+                "s6:BitVecs5:ofFin",
+                "s6:BitVecs5:ofNat",
+                "s3:Fin",
+                "s3:Fins2:mk",
+                "s5:UInt8s8:ofBitVec",
+                "s6:UInt16",
+                "s6:UInt16s8:ofBitVec",
+                "s6:UInt16s5:ofNat",
+                "s6:UInt32",
+                "s6:UInt32s8:ofBitVec",
+                "s6:UInt32s5:ofNat",
+                "s6:UInt64",
+                "s6:UInt64s8:ofBitVec",
+                "s6:UInt64s5:ofNat",
             ] {
                 keep_names.push(Name::new(spec));
             }
@@ -2500,6 +2535,9 @@ impl Kernel {
             partial_constants: self.partial_constants.clone(),
             canonical_nat: self.canonical_nat,
             verified_nat_ops: self.verified_nat_ops,
+            bv_bloom: self.bv_bloom,
+            bv_variants: self.bv_variants,
+            bv_ofnat_mask: self.bv_ofnat_mask,
             format_v32: self.format_v32,
             fuel_limit: self.fuel_limit,
             susz_ctx: self.susz_ctx.clone(),
@@ -2563,6 +2601,9 @@ impl Kernel {
             partial_constants: seed.partial_constants.clone(),
             canonical_nat: seed.canonical_nat,
             verified_nat_ops: seed.verified_nat_ops,
+            bv_bloom: seed.bv_bloom,
+            bv_variants: seed.bv_variants,
+            bv_ofnat_mask: seed.bv_ofnat_mask,
             format_v32: seed.format_v32,
             fuel_limit: seed.fuel_limit,
             susz_ctx: seed.susz_ctx.clone(),

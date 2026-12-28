@@ -71,6 +71,7 @@ macro_rules! lookup {
     }};
 }
 
+mod bv;
 mod eq;
 mod derive;
 mod heap;

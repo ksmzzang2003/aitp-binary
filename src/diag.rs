@@ -917,6 +917,10 @@ pub fn finish(
     error: Option<(&str, Option<&'static str>)>,
 ) {
     let Some(monitor) = monitor else {
+        let (bv_accel, bv_checked, bv_mismatch) = crate::kernel::bitvec::bv_counters();
+        if bv_checked > 0 || bv_mismatch > 0 {
+            eprintln!("[bv] accelerated {bv_accel}, shadow checked {bv_checked}, mismatch {bv_mismatch}");
+        }
         return;
     };
     STOP.store(true, Relaxed);
@@ -973,6 +977,10 @@ pub fn finish(
         DECLARATIONS.load(Relaxed),
         megabytes(memory.peak)
     );
+    let (bv_accel, bv_checked, bv_mismatch) = crate::kernel::bitvec::bv_counters();
+    if bv_accel > 0 || bv_checked > 0 {
+        eprintln!("[bv] accelerated {bv_accel}, shadow checked {bv_checked}, mismatch {bv_mismatch}");
+    }
     if detailed() {
         let mut shares = (0..PHASES)
             .map(|i| (SAMPLES_EXCLUSIVE[i].load(Relaxed), PHASE_NAMES[i]))

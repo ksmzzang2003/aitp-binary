@@ -222,7 +222,8 @@ impl Kernel {
         matches!(&self.arena.get(head), Node::Const(name, _)
             if name.as_str().strip_prefix("s3:Nat").is_some_and(|field| NatOp::from_field(field).is_some())
                 || name.as_str() == BYTE_ARRAY_SIZE
-                || name.as_str() == BYTE_ARRAY_GET_AS_NAT)
+                || name.as_str() == BYTE_ARRAY_GET_AS_NAT
+                || self.fast_const(*name).is_some_and(|fc| fc.bv_op != 0))
     }
 
     // Reduce on an open left operand before evaluating a potentially expensive value.
@@ -563,6 +564,9 @@ impl Kernel {
     }
 
     fn reduce_native_uncached(&mut self, term: ExprId, depth: usize) -> Result<Option<ExprId>> {
+        if let Some(value) = self.reduce_bv_native(term, depth)? {
+            return Ok(Some(value));
+        }
         let Node::App(fun, last) = self.arena.get(term) else {
             return Ok(None);
         };
@@ -669,6 +673,189 @@ impl Kernel {
         };
         let result = arithmetic::compute(op, a_ref, b_ref);
         self.native_result(result).map(Some)
+    }
+
+
+    /// Native `BitVec`/`UIntN` reduction on the plain kernel path, under
+    /// the same verified-operation discipline as the hash-consed checker
+    /// (`kernel::bitvec`). Returns the constructor form for value ops.
+    fn reduce_bv_native(&mut self, term: ExprId, depth: usize) -> Result<Option<ExprId>> {
+        use super::bitvec::{self, BvResult, FAM_BITVEC, V_SHIFT_MOD_W, V_SHIFT_NAT, op};
+        if !bitvec::bv_enabled() {
+            return Ok(None);
+        }
+        // Spine: head constant and arguments in order.
+        let mut args = Vec::new();
+        let mut head = term;
+        while let Node::App(fun, arg) = self.arena.get(head) {
+            args.push(arg);
+            head = fun;
+        }
+        args.reverse();
+        let Node::Const(name, levels) = self.arena.get(head) else {
+            return Ok(None);
+        };
+        if !levels.is_empty() || args.is_empty() || args.len() > 3 {
+            return Ok(None);
+        }
+        let (word, bit) = bitvec::bloom_bit(name);
+        if self.bv_bloom[word >> 5][word & 31] & bit == 0 {
+            return Ok(None);
+        }
+        let Some(code) = self.fast_const(name).map(|fc| fc.bv_op).filter(|c| *c != 0) else {
+            return Ok(None);
+        };
+        let family = code >> 5;
+        let op_code = code & 31;
+        let variant = self.bv_variants[family as usize][op_code as usize];
+        let (w, rest): (u32, &[ExprId]) = if family == FAM_BITVEC {
+            let width = self.literal_operand(args[0], false, depth + 1)?;
+            let Node::Nat(width) = self.arena.get(width) else {
+                return Ok(None);
+            };
+            let Some(width) = width.to_u64().filter(|w| *w <= 64) else {
+                return Ok(None);
+            };
+            (width as u32, &args[1..])
+        } else {
+            (bitvec::family_width(family).unwrap_or(0), &args[..])
+        };
+        let mask: u128 = if w >= 64 { u64::MAX as u128 } else { (1u128 << w) - 1 };
+        let operand = |k: &mut Self, x: ExprId| -> Result<Option<u128>> {
+            let inner = if family == FAM_BITVEC {
+                x
+            } else {
+                k.intern(Node::Proj(Name::new(bitvec::family_type_name(family)), 0, x))
+            };
+            let fin = k.intern(Node::Proj(Name::new("s6:BitVec"), 0, inner));
+            let proj = k.intern(Node::Proj(Name::new("s3:Fin"), 0, fin));
+            let value = k.literal_operand(proj, false, depth + 1)?;
+            Ok(match k.arena.get(value) {
+                Node::Nat(n) => bitvec::natlit_u128(n),
+                _ => None,
+            })
+        };
+        let result: BvResult = if op_code == op::OF_NAT {
+            if rest.len() != 1 {
+                return Ok(None);
+            }
+            let nat = self.literal_operand(rest[0], false, depth + 1)?;
+            let Node::Nat(nat) = self.arena.get(nat) else {
+                return Ok(None);
+            };
+            if nat.bits() <= u64::from(w) {
+                return Ok(None);
+            }
+            BvResult::Value(bitvec::natlit_mod_mask(nat, mask))
+        } else {
+            if rest.is_empty() || rest.len() > 2 {
+                return Ok(None);
+            }
+            let Some(a) = operand(self, rest[0])? else {
+                return Ok(None);
+            };
+            if a > mask {
+                return Ok(None);
+            }
+            let b: u128 = if rest.len() == 2 {
+                if variant & V_SHIFT_NAT != 0 {
+                    let s = self.literal_operand(rest[1], false, depth + 1)?;
+                    let Node::Nat(s) = self.arena.get(s) else {
+                        return Ok(None);
+                    };
+                    if variant & V_SHIFT_MOD_W != 0 && w > 0 {
+                        u128::from(bitvec::natlit_mod_u64(s, u64::from(w)))
+                    } else {
+                        bitvec::natlit_u128(s).unwrap_or(u128::MAX)
+                    }
+                } else {
+                    let Some(b) = operand(self, rest[1])? else {
+                        return Ok(None);
+                    };
+                    if b > mask {
+                        return Ok(None);
+                    }
+                    b
+                }
+            } else {
+                0
+            };
+            bitvec::compute(op_code, variant, w, a, b)
+        };
+        let folded = match result {
+            BvResult::Value(r) => {
+                if self.bv_ofnat_mask & (1u8 << family) == 0 {
+                    return Ok(None);
+                }
+                let of_nat_name = Name::new(bitvec::family_of_nat_name(family));
+                let Some(fc) = self.fast_const(of_nat_name) else {
+                    return Ok(None);
+                };
+                if self.order_limit.is_some_and(|limit| fc.order >= limit) {
+                    return Ok(None);
+                }
+                let of_nat = self.intern(Node::Const(
+                    of_nat_name,
+                    crate::arena::level::Levels::empty(),
+                ));
+                let lit = self.intern(Node::Nat(crate::arena::lit::NatLit::from_u64(r as u64)));
+                let app = if family == FAM_BITVEC {
+                    self.apply(of_nat, [args[0], lit])
+                } else {
+                    self.apply(of_nat, [lit])
+                };
+                // Constructor form, as ordinary unfolding would give.
+                self.whnf(app, depth + 1)?
+            }
+            BvResult::Bool(b) => {
+                let name = if b { "s4:Bools4:true" } else { "s4:Bools5:false" };
+                self.intern(Node::Const(
+                    Name::new(name),
+                    crate::arena::level::Levels::empty(),
+                ))
+            }
+            BvResult::Nat(r) => {
+                self.intern(Node::Nat(crate::arena::lit::NatLit::from_u64(r as u64)))
+            }
+        };
+        bitvec::BV_ACCEL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if bitvec::bv_shadow() {
+            if let Some(unfolded) = self.unfold_head(term, depth + 1)? {
+                let existing = self.whnf(unfolded, depth + 1)?;
+                let actual: Option<BvResult> = match result {
+                    BvResult::Value(_) => operand(self, existing)?.map(BvResult::Value),
+                    BvResult::Nat(_) => {
+                        let value = self.literal_operand(existing, false, depth + 1)?;
+                        match self.arena.get(value) {
+                            Node::Nat(n) => bitvec::natlit_u128(n).map(BvResult::Nat),
+                            _ => None,
+                        }
+                    }
+                    BvResult::Bool(_) => match self.arena.get(existing) {
+                        Node::Const(n, _) if n.as_str() == "s4:Bools4:true" => {
+                            Some(BvResult::Bool(true))
+                        }
+                        Node::Const(n, _) if n.as_str() == "s4:Bools5:false" => {
+                            Some(BvResult::Bool(false))
+                        }
+                        _ => None,
+                    },
+                };
+                if let Some(actual) = actual {
+                    bitvec::BV_SHADOW_CHECKED
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if actual != result {
+                        bitvec::BV_SHADOW_MISMATCH
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        eprintln!(
+                            "[bv] shadow mismatch (plain): accelerated {result:?}, ordinary {actual:?}"
+                        );
+                        return Ok(Some(existing));
+                    }
+                }
+            }
+        }
+        Ok(Some(folded))
     }
 
     /// The term for the result of a native operation.

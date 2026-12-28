@@ -609,7 +609,7 @@ pub(crate) fn resolve_names_parallel(
                     let n = Name::new(s);
                     resolved[in_id as usize] = n;
                     max_raw = max_raw.max(n.raw() as usize + 1);
-                    if s.starts_with("s3:Nat") {
+                    if s.starts_with("s3:Nat") || crate::kernel::bitvec::is_candidate(s) || s == "s9:ByteArrays4:size" || s == "s9:ByteArrays9:getAsNat!" {
                         nat_names.insert(n);
                     }
                 }
@@ -662,7 +662,7 @@ pub(crate) fn resolve_names_parallel(
                                 std::collections::hash_map::Entry::Vacant(e) => {
                                     values.push(s);
                                     e.insert(next_local);
-                                    if s.starts_with("s3:Nat") {
+                                    if s.starts_with("s3:Nat") || crate::kernel::bitvec::is_candidate(s) || s == "s9:ByteArrays4:size" || s == "s9:ByteArrays9:getAsNat!" {
                                         nat_locals.push(next_local);
                                     }
                                     mappings.push((in_id, next_local));
