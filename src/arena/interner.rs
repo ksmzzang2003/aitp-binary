@@ -174,6 +174,16 @@ struct BulkSlab {
     /// (`0` for a pure file-backed slab; `p_bytes` for a contiguous split slab).
     #[cfg(target_os = "linux")]
     file_offset: usize,
+    /// Expression index stored at `file_offset`: `0` when the slab holds the
+    /// arena from its first node (a pure file slab, the `.lbin` node section,
+    /// uncompacted metadata), `p_aligned` for a split slab whose resident
+    /// prefix is a separate VMA. Eviction addresses a range by
+    /// `file_offset + (ie - evict_base_ie) * width`, so the arena's
+    /// protection floor (`evict_start_ie`, which for a partitioned `.lbin`
+    /// is `p_aligned` even though its slab starts at node 0) stays a
+    /// separate concept from where the slab's bytes begin.
+    #[cfg(target_os = "linux")]
+    evict_base_ie: usize,
 }
 
 unsafe impl Send for BulkSlab {}
@@ -227,6 +237,7 @@ impl BulkSlab {
             file_backed: false,
             evictable: false,
             file_offset: 0,
+            evict_base_ie: 0,
         })
     }
 
@@ -274,6 +285,8 @@ impl BulkSlab {
             file_backed: false,
             evictable: true,
             file_offset: p_bytes,
+            // Split-anonymous slabs hold metadata (4 B/node).
+            evict_base_ie: p_bytes / 4,
         })
     }
 
@@ -380,6 +393,8 @@ impl BulkSlab {
             file_backed: true,
             evictable: true,
             file_offset: p_bytes,
+            // The split node slab (8 B/node).
+            evict_base_ie: p_bytes / 8,
         })
     }
 
@@ -590,6 +605,7 @@ fn file_slab(bytes: usize) -> Option<BulkSlab> {
         file_backed: true,
         evictable: true,
         file_offset: 0,
+        evict_base_ie: 0,
     })
 }
 
@@ -1353,6 +1369,27 @@ pub(crate) struct CompactRemap {
 }
 
 impl CompactRemap {
+    /// Old node count.
+    pub(crate) fn n(&self) -> usize {
+        self.n
+    }
+    /// Persistent node count (before alignment padding).
+    pub(crate) fn p(&self) -> usize {
+        self.p
+    }
+    /// Proof-only node count.
+    pub(crate) fn q(&self) -> usize {
+        self.n - self.p
+    }
+    /// First proof-only index in the partitioned layout.
+    pub(crate) fn p_aligned(&self) -> usize {
+        self.p_aligned as usize
+    }
+    /// Whether old index `idx` is persistent.
+    pub(crate) fn is_persistent(&self, idx: usize) -> bool {
+        idx < self.n && (self.bits[idx >> 6] >> (idx & 63)) & 1 != 0
+    }
+
     /// Count of persistent (`1`) bits strictly before `idx` (`0..=n`).
     #[inline(always)]
     pub(crate) fn rank1(&self, idx: usize) -> usize {
@@ -1711,6 +1748,10 @@ impl Arena {
     /// temporaries past `count` copy-on-write only the tail pages, and
     /// the whole section stays evictable like a file-backed slab.
     /// Metadata starts uncomputed, as after the parallel loader.
+    /// `persistent` is the partitioned layout's proof-only start (0 for
+    /// an unpartitioned table): eviction never drops indices below it,
+    /// so persistent node/metadata pages stay resident while proof
+    /// windows stream past `MADV_DONTNEED`, as after compaction.
     ///
     /// # Safety
     /// `base..base+bytes` must be a live mapping whose node section holds
@@ -1722,6 +1763,7 @@ impl Arena {
         bytes: usize,
         node_off: usize,
         count: usize,
+        persistent: usize,
         wide: Box<WideStore>,
     ) -> Self {
         let chunks = count.div_ceil(CHUNK);
@@ -1739,6 +1781,7 @@ impl Arena {
                     file_backed: true,
                     evictable: true,
                     file_offset: node_off,
+                    evict_base_ie: 0,
                 }],
                 bulk_chunks: chunks,
                 ptrs,
@@ -1746,11 +1789,38 @@ impl Arena {
             },
             wide,
             unindexed: true,
+            evict_start_ie: persistent.min(count),
             external: true,
             external_len: count,
             ..Self::default()
         };
         arena.metas.extend_uncomputed(count);
+        // Suppress fault-around on proof metadata: a stray read of an
+        // evicted proof meta page would otherwise map the cached pages
+        // around it (up to 64 KiB), and a persistent meta read near the
+        // boundary would pull proof pages in with it. The advice splits
+        // the VMA at the page-aligned boundary, so persistent metadata
+        // keeps its fault-around. Sequential proof-meta fills write
+        // every page anyway and lose nothing.
+        const MADV_RANDOM: i32 = 1;
+        for slab in [
+            arena.metas.bulk_slabs.last(),
+            arena.metas.side_bulk_slabs.last(),
+        ] {
+            if let Some(s) = slab {
+                let lo = arena.evict_start_ie * 4;
+                if lo < s.bytes {
+                    // SAFETY: the range lies inside the metadata slab.
+                    unsafe {
+                        let _ = madvise(
+                            s.ptr.add(lo) as *mut std::ffi::c_void,
+                            s.bytes - lo,
+                            MADV_RANDOM,
+                        );
+                    }
+                }
+            }
+        }
         arena
     }
 
@@ -1873,39 +1943,30 @@ impl Arena {
         self.base.is_none() && self.unindexed
     }
 
-    /// Separate an unindexed base arena into two contiguous regions:
-    /// - `[0 .. p_aligned)`: expressions reachable from `roots` (types,
-    ///   unfoldable definitions, inductives, recursors) packed into an
-    ///   anonymous THP RAM slab for fast, zero-fault lookups.
-    /// - `[p_aligned .. p_aligned + q)`: proof-only expressions in original
-    ///   file order inside a file-backed `O_TMPFILE` slab so completed proof
-    ///   windows can be evicted with `MADV_DONTNEED` without re-faulting on
-    ///   later constant lookups.
-    ///
-    /// Returns `(remap, p, p_aligned, old_garbage)` where `remap[old_index]` is
-    /// the 1-based raw `ExprId` of the remapped node (`new_index + 1`), and
-    /// `old_garbage` holds the evicted pre-compaction slabs so the caller can
-    /// drop them concurrently with table remapping / metadata filling.
-    pub(crate) fn compact_persistent(
-        &mut self,
+    /// Classify nodes as persistent (reachable from `roots`, plus
+    /// long-range-edge targets) or proof-only, and build the rank remap
+    /// that packs persistent nodes into `[0..p_aligned)` (padded to
+    /// `align`) and proof-only nodes after them in original order.
+    /// Shared by [`Self::compact_persistent`] (which copies the arena
+    /// into split slabs) and the `.lbin` converter (which writes the
+    /// partitioned layout straight to the file, so checking can keep
+    /// persistent pages resident and stream proof pages past eviction).
+    /// The arena itself is unchanged, apart from evicting file-backed
+    /// pages behind the marking scan.
+    pub(crate) fn mark_persistent(
+        &self,
         roots: &[ExprId],
         pre_long_edges: Option<Vec<u64>>,
-    ) -> Option<(CompactRemap, usize, usize, Box<dyn std::any::Any + Send>)> {
-        if self.external {
-            return None;
-        }
+        align: usize,
+    ) -> Option<CompactRemap> {
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (roots, pre_long_edges);
+            let _ = (roots, pre_long_edges, align);
             return None;
         }
         #[cfg(target_os = "linux")]
         {
-            if self.base.is_some()
-                || !self.unindexed
-                || self.nodes.len < compact_min_nodes()
-                || !file_slabs_enabled()
-            {
+            if self.base.is_some() || !self.unindexed || self.external {
                 return None;
             }
             let n = self.nodes.len;
@@ -2198,37 +2259,10 @@ impl Arena {
             }
             let p: usize = p_counts.iter().sum();
             let q = n - p;
-            if q < CHUNK * 2 {
+            let p_aligned = p.next_multiple_of(align).max(align);
+            if p_aligned + q >= (1 << 31) {
                 return None;
             }
-            let p_aligned = p.next_multiple_of(CHUNK).max(CHUNK);
-            let new_len = p_aligned + q;
-            if new_len >= (1 << 31) {
-                return None;
-            }
-            let p_chunks = p_aligned >> CHUNK_BITS;
-            let q_chunks = q.div_ceil(CHUNK);
-            let p_node_bytes = p_chunks * CHUNK * 8;
-            let q_node_bytes = q_chunks * CHUNK * 8;
-            let p_meta_bytes = p_chunks * CHUNK * 4;
-            let q_meta_bytes = q_chunks * CHUNK * 4;
-            let nodes_slab = BulkSlab::alloc_split(p_node_bytes, q_node_bytes)?;
-            let metas_slab = BulkSlab::alloc_split_anon(p_meta_bytes, q_meta_bytes)?;
-            // The side slab mirrors the primary's split; its q pages are
-            // evictable-anonymous like the primary's, and its p pages only
-            // fault in where a persistent node has a deep mask.
-            let side_slab = BulkSlab::alloc_split_anon(p_meta_bytes, q_meta_bytes)?;
-            // Sparse side writes must fault single pages, not the 2 MiB
-            // hugepages the split allocator advises on the p region.
-            const MADV_NOHUGEPAGE: i32 = 15;
-            unsafe {
-                let _ = madvise(
-                    side_slab.ptr as *mut std::ffi::c_void,
-                    side_slab.bytes,
-                    MADV_NOHUGEPAGE,
-                );
-            }
-
             // Build per-word cumulative popcounts (~14 MiB on Mathlib) instead of
             // a 4 B/node `Vec<u32>` (~880 MiB), cutting compaction RSS peak by >800 MiB.
             let mut cum: Vec<u32> = Vec::with_capacity(num_words);
@@ -2271,6 +2305,78 @@ impl Arena {
                 n,
                 p,
             };
+
+            Some(remap)
+        }
+    }
+
+    /// Separate an unindexed base arena into two contiguous regions:
+    /// - `[0 .. p_aligned)`: expressions reachable from `roots` (types,
+    ///   unfoldable definitions, inductives, recursors) packed into an
+    ///   anonymous THP RAM slab for fast, zero-fault lookups.
+    /// - `[p_aligned .. p_aligned + q)`: proof-only expressions in original
+    ///   file order inside a file-backed `O_TMPFILE` slab so completed proof
+    ///   windows can be evicted with `MADV_DONTNEED` without re-faulting on
+    ///   later constant lookups.
+    ///
+    /// Returns `(remap, p, p_aligned, old_garbage)` where `remap[old_index]` is
+    /// the 1-based raw `ExprId` of the remapped node (`new_index + 1`), and
+    /// `old_garbage` holds the evicted pre-compaction slabs so the caller can
+    /// drop them concurrently with table remapping / metadata filling.
+    pub(crate) fn compact_persistent(
+        &mut self,
+        roots: &[ExprId],
+        pre_long_edges: Option<Vec<u64>>,
+    ) -> Option<(CompactRemap, usize, usize, Box<dyn std::any::Any + Send>)> {
+        if self.external {
+            return None;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (roots, pre_long_edges);
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if self.base.is_some()
+                || !self.unindexed
+                || self.nodes.len < compact_min_nodes()
+                || !file_slabs_enabled()
+            {
+                return None;
+            }
+            let remap = self.mark_persistent(roots, pre_long_edges, CHUNK)?;
+            let (n, p, p_aligned) = (remap.n(), remap.p(), remap.p_aligned());
+            let q = n - p;
+            if q < CHUNK * 2 {
+                return None;
+            }
+            let new_len = p_aligned + q;
+            let n_threads = std::thread::available_parallelism()
+                .map_or(1, |p| p.get())
+                .min(8);
+            let p_chunks = p_aligned >> CHUNK_BITS;
+            let q_chunks = q.div_ceil(CHUNK);
+            let p_node_bytes = p_chunks * CHUNK * 8;
+            let q_node_bytes = q_chunks * CHUNK * 8;
+            let p_meta_bytes = p_chunks * CHUNK * 4;
+            let q_meta_bytes = q_chunks * CHUNK * 4;
+            let nodes_slab = BulkSlab::alloc_split(p_node_bytes, q_node_bytes)?;
+            let metas_slab = BulkSlab::alloc_split_anon(p_meta_bytes, q_meta_bytes)?;
+            // The side slab mirrors the primary's split; its q pages are
+            // evictable-anonymous like the primary's, and its p pages only
+            // fault in where a persistent node has a deep mask.
+            let side_slab = BulkSlab::alloc_split_anon(p_meta_bytes, q_meta_bytes)?;
+            // Sparse side writes must fault single pages, not the 2 MiB
+            // hugepages the split allocator advises on the p region.
+            const MADV_NOHUGEPAGE: i32 = 15;
+            unsafe {
+                let _ = madvise(
+                    side_slab.ptr as *mut std::ffi::c_void,
+                    side_slab.bytes,
+                    MADV_NOHUGEPAGE,
+                );
+            }
 
             let dst_nodes_base = nodes_slab.ptr as *mut u64;
             let q_nodes_ptr = unsafe { nodes_slab.ptr.add(p_node_bytes) };
@@ -2471,6 +2577,43 @@ impl Arena {
         }
     }
 
+    /// `MADV_DONTNEED` the whole pages of `slab` holding expression indices
+    /// `[start_ie..end_ie)` (clamped to `limit` and to the arena's
+    /// protection floor), at `width` bytes per index. The slab's own
+    /// `evict_base_ie`/`file_offset` pair locates index 0 of the range:
+    /// for a partitioned `.lbin` the floor is `p_aligned` while the slab
+    /// still starts at node 0, and addressing from the floor instead
+    /// would drop persistent pages and never reach the proof tail.
+    #[cfg(target_os = "linux")]
+    fn evict_slab_range(
+        &self,
+        slab: &BulkSlab,
+        width: usize,
+        start_ie: usize,
+        end_ie: usize,
+        limit: usize,
+    ) {
+        const MADV_DONTNEED: i32 = 4;
+        let s_ie = start_ie.max(self.evict_start_ie).max(slab.evict_base_ie);
+        let e_ie = end_ie.min(limit);
+        if e_ie <= s_ie {
+            return;
+        }
+        let lo = (slab.file_offset + (s_ie - slab.evict_base_ie) * width).next_multiple_of(4096);
+        let hi = (slab.file_offset + (e_ie - slab.evict_base_ie) * width) & !4095;
+        if hi > lo && hi <= slab.bytes {
+            // SAFETY: the range lies inside the slab's evictable VMA and
+            // holds only file-backed or lazily-recomputable bytes.
+            unsafe {
+                let _ = madvise(
+                    slab.ptr.add(lo) as *mut std::ffi::c_void,
+                    hi - lo,
+                    MADV_DONTNEED,
+                );
+            }
+        }
+    }
+
     /// Evict completed expression nodes (when file-backed) in `[start_ie..end_ie)`.
     pub(crate) fn evict_nodes_range(&self, start_ie: usize, end_ie: usize) {
         #[cfg(target_os = "linux")]
@@ -2478,31 +2621,14 @@ impl Arena {
             if self.base.is_some() || start_ie >= end_ie {
                 return;
             }
-            const MADV_DONTNEED: i32 = 4;
             if let Some(s) = self.nodes.bulk_slabs.last()
                 && s.file_backed
             {
-                let base_ie = self.evict_start_ie;
-                let s_ie = start_ie.max(base_ie);
                 let mut limit = (self.nodes.bulk_chunks * CHUNK).min(self.nodes.len);
                 if self.external {
                     limit = limit.min(self.external_len);
                 }
-                let e_ie = end_ie.min(limit);
-                if e_ie > s_ie {
-                    let lo = ((s_ie - base_ie) * 8).next_multiple_of(4096);
-                    let hi = ((e_ie - base_ie) * 8) & !4095;
-                    let q_bytes = s.bytes.saturating_sub(s.file_offset);
-                    if hi > lo && hi <= q_bytes {
-                        unsafe {
-                            let _ = madvise(
-                                s.ptr.add(s.file_offset + lo) as *mut std::ffi::c_void,
-                                hi - lo,
-                                MADV_DONTNEED,
-                            );
-                        }
-                    }
-                }
+                self.evict_slab_range(s, 8, start_ie, end_ie, limit);
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -2518,11 +2644,11 @@ impl Arena {
             if self.base.is_some() || start_ie >= end_ie {
                 return;
             }
-            const MADV_DONTNEED: i32 = 4;
             // Primary pages first, then side pages: a reader racing the
             // eviction either sees the primary already zeroed (and
             // recomputes) or loads a zero side word for a primary claiming
             // one, which `ChunkedMeta::load` likewise rejects.
+            let limit = (self.metas.bulk_chunks * CHUNK).min(self.metas.len);
             for slab in [
                 self.metas.bulk_slabs.last(),
                 self.metas.side_bulk_slabs.last(),
@@ -2530,24 +2656,7 @@ impl Arena {
                 if let Some(s) = slab
                     && s.evictable
                 {
-                    let base_ie = self.evict_start_ie;
-                    let s_ie = start_ie.max(base_ie);
-                    let limit = (self.metas.bulk_chunks * CHUNK).min(self.metas.len);
-                    let e_ie = end_ie.min(limit);
-                    if e_ie > s_ie {
-                        let lo = ((s_ie - base_ie) * 4).next_multiple_of(4096);
-                        let hi = ((e_ie - base_ie) * 4) & !4095;
-                        let q_bytes = s.bytes.saturating_sub(s.file_offset);
-                        if hi > lo && hi <= q_bytes {
-                            unsafe {
-                                let _ = madvise(
-                                    s.ptr.add(s.file_offset + lo) as *mut std::ffi::c_void,
-                                    hi - lo,
-                                    MADV_DONTNEED,
-                                );
-                            }
-                        }
-                    }
+                    self.evict_slab_range(s, 4, start_ie, end_ie, limit);
                 }
             }
         }

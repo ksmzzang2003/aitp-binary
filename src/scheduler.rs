@@ -825,6 +825,9 @@ fn check_parallel_inner(
     let (seed, repeated) = {
         crate::profile_span!("scheduler_seed");
         kernel.compact_arena(&mut tasks);
+        if threads > 1 {
+            kernel.fill_external_persistent_metas();
+        }
         let mut freeze = || {
             let seed = kernel.seed(threads);
             kernel.release_hc();

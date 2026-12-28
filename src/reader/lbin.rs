@@ -15,15 +15,25 @@
 //! read/write: reads fault file pages in (evictable with `MADV_DONTNEED`,
 //! like the loader's file-backed slabs), while the few temporary nodes
 //! interned during replay copy-on-write only the tail pages they touch.
+//!
+//! Version 2 partitions the node table by the same liveness
+//! classification arena compaction uses: persistent nodes (types,
+//! unfoldable values, inductives, recursors) first, then proof-only
+//! nodes in original order, with every child/declaration reference
+//! remapped at conversion time. Checking therefore keeps only the
+//! persistent region resident and streams proof windows past
+//! `MADV_DONTNEED` eviction, instead of re-faulting persistent pages
+//! scattered through the whole table. Version 1 files (unpartitioned)
+//! still read, with the whole table evictable.
 
 use crate::{
     arena::{
         expr::{ExprId, Node},
-        interner::Arena,
+        interner::{Arena, CompactRemap},
         level::{LevelNode, Levels, Univ},
         lit::{ByteArrayLit, NatLit, StrLit},
         name::{Name, Params},
-        packed::{WideStore, is_wide},
+        packed::{WideStore, is_wide, pack, wide_word},
     },
     error::{Error, Result},
     kernel::{
@@ -38,7 +48,7 @@ use std::{
 };
 
 pub(crate) const MAGIC: &[u8; 8] = b"LBIN\r\n\x1a\n";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const HEADER_LEN: usize = 512;
 /// Section indices in the header table.
 const SEC_NAMES: usize = 0;
@@ -290,6 +300,8 @@ struct Header {
     orig_size: u64,
     counts: [u64; SECTIONS],
     sections: [(u64, u64); SECTIONS],
+    /// First proof-only node index (0 = unpartitioned, version 1).
+    persistent: u64,
 }
 
 impl Header {
@@ -311,6 +323,7 @@ impl Header {
             out[at + 8..at + 16].copy_from_slice(&len.to_le_bytes());
             at += 16;
         }
+        out[at..at + 8].copy_from_slice(&self.persistent.to_le_bytes());
         out
     }
 
@@ -320,7 +333,8 @@ impl Header {
         }
         let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-        if u32_at(8) != VERSION {
+        let version = u32_at(8);
+        if version != 1 && version != VERSION {
             return Err(invalid("unsupported .lbin version"));
         }
         if bytes[13] != 1 || cfg!(target_endian = "big") {
@@ -343,6 +357,7 @@ impl Header {
             orig_size: u64_at(24),
             counts,
             sections,
+            persistent: if version >= 2 { u64_at(at) } else { 0 },
         })
     }
 }
@@ -351,40 +366,109 @@ fn align_up(value: u64, align: u64) -> u64 {
     value.div_ceil(align) * align
 }
 
+/// A node's children under the partition remap.
+fn remap_node(node: Node, remap: &CompactRemap) -> Node {
+    let m = |id: ExprId| remap.map_id(id);
+    match node {
+        Node::App(a, b) => Node::App(m(a), m(b)),
+        Node::Lam(a, b) => Node::Lam(m(a), m(b)),
+        Node::Pi(a, b) => Node::Pi(m(a), m(b)),
+        Node::Let(a, b, c) => Node::Let(m(a), m(b), m(c)),
+        Node::Proj(name, idx, e) => Node::Proj(name, idx, m(e)),
+        other => other,
+    }
+}
+
+/// The partitioned word of old node `index`, plus its wide record when
+/// the remapped node still does not pack. Wide payloads are assigned in
+/// old-index order (`wide_next`), so the wide-collecting scan and the
+/// node-writing scan agree without storing every word.
+fn partitioned_word(
+    arena: &Arena,
+    index: usize,
+    remap: &CompactRemap,
+    wide_next: &mut usize,
+) -> (u64, Option<(Node, u32)>) {
+    const ID_MASK: u64 = (1 << 31) - 1;
+    let id = ExprId::from_raw(index as u32 + 1).unwrap();
+    let word = arena.word(id);
+    if word >> 62 < 3 {
+        let a = remap.map_raw(((word >> 31) & ID_MASK) as usize - 1);
+        let b = remap.map_raw((word & ID_MASK) as usize - 1);
+        return ((word & (3 << 62)) | (u64::from(a) << 31) | u64::from(b), None);
+    }
+    if is_wide(word) {
+        let node = remap_node(arena.get(id), remap);
+        return match pack(node) {
+            Some(packed) => (packed, None),
+            None => {
+                let owner = remap.map_raw(index) - 1;
+                let word = wide_word(*wide_next);
+                *wide_next += 1;
+                (word, Some((node, owner)))
+            }
+        };
+    }
+    (word, None)
+}
+
 /// Write `kernel`'s loaded tables, arena nodes and recorded declarations
-/// to `out` as an `.lbin` file. Sections are written sequentially after a
-/// placeholder header, which is patched once the declaration section (the
-/// recorded side stream, copied last) has its final length.
+/// to `out` as an `.lbin` file, partitioning the node table into
+/// persistent/proof-only regions when the liveness classification
+/// applies. Sections are written sequentially after a placeholder
+/// header, which is patched once the declaration section (the recorded
+/// side stream, copied or remapped last) has its final length.
 pub(crate) fn write(
-    kernel: &Kernel,
+    kernel: &mut Kernel,
     mut recorder: Recorder,
     decl_count: usize,
     orig_size: u64,
     out: &Path,
 ) -> Result<()> {
     recorder.flush()?;
+    let remap = kernel.lbin_partition();
     let names = crate::arena::name::snapshot_names();
     let str_lits = crate::arena::lit::snapshot_str_lits();
     let byte_arrays = crate::arena::lit::snapshot_byte_arrays();
     let big_nats = crate::arena::lit::snapshot_big_nats();
     let (level_nodes, level_lists) = crate::arena::level::snapshot_levels();
     let arena = kernel.arena();
-    let node_count = arena.checkpoint();
+    let old_count = arena.checkpoint();
+    let node_count = remap
+        .as_ref()
+        .map_or(old_count, |remap| remap.p_aligned() + remap.q());
 
     // Wide (unpacked) nodes, by their payload index in the packed words.
-    // Payloads left behind by truncated temporaries become dummy records
-    // so every referenced payload keeps its index.
-    let mut wide: Vec<Option<(Node, u32)>> = Vec::new();
-    for index in 0..node_count {
-        let id = ExprId::from_raw(index as u32 + 1).unwrap();
-        let word = arena.word(id);
-        if is_wide(word) {
-            let payload = (word & ((1u64 << 58) - 1)) as usize;
-            if payload >= wide.len() {
-                wide.resize_with(payload + 1, || None);
+    // Unpartitioned, payloads left behind by truncated temporaries become
+    // dummy records so every referenced payload keeps its index;
+    // partitioned, payloads are reassigned in old-index order to the
+    // nodes that still do not pack after remapping.
+    let mut wide: Vec<(Node, u32)> = Vec::new();
+    if let Some(remap) = &remap {
+        let mut wide_next = 0usize;
+        for index in 0..old_count {
+            if let (_, Some(record)) = partitioned_word(arena, index, remap, &mut wide_next) {
+                wide.push(record);
             }
-            wide[payload] = Some((arena.get(id), index as u32));
         }
+        debug_assert_eq!(wide_next, wide.len());
+    } else {
+        let mut slots: Vec<Option<(Node, u32)>> = Vec::new();
+        for index in 0..old_count {
+            let id = ExprId::from_raw(index as u32 + 1).unwrap();
+            let word = arena.word(id);
+            if is_wide(word) {
+                let payload = (word & ((1u64 << 58) - 1)) as usize;
+                if payload >= slots.len() {
+                    slots.resize_with(payload + 1, || None);
+                }
+                slots[payload] = Some((arena.get(id), index as u32));
+            }
+        }
+        wide = slots
+            .into_iter()
+            .map(|entry| entry.unwrap_or((Node::ErasedProof, 0)))
+            .collect();
     }
 
     let pool_len = |lens: &mut dyn Iterator<Item = usize>| -> u64 {
@@ -437,6 +521,7 @@ pub(crate) fn write(
             recorder.count,
         ],
         sections,
+        persistent: remap.as_ref().map_or(0, |remap| remap.p_aligned() as u64),
     };
 
     let file = File::create(out).map_err(io_err)?;
@@ -543,7 +628,7 @@ pub(crate) fn write(
     {
         let mut buf = Vec::with_capacity(wide.len() * 32);
         for entry in &wide {
-            let (node, owner) = entry.unwrap_or((Node::ErasedProof, 0));
+            let (node, owner) = *entry;
             let (tag, x, y, z): (u32, u64, u64, u64) = match node {
                 Node::Bvar(i) => (0, i as u64, 0, 0),
                 Node::Local(i) => (1, i as u64, 0, 0),
@@ -582,7 +667,62 @@ pub(crate) fn write(
     }
 
     pad_to(&mut writer, &mut written, sections[SEC_NODES].0)?;
-    {
+    if let Some(remap) = &remap {
+        // Partitioned: one scan in old order feeds two buffered streams
+        // at their file offsets (persistent, then alignment padding of
+        // inert leaves, then proof-only), evicting the source arena
+        // behind the scan so conversion does not re-pin it.
+        use std::os::unix::fs::FileExt;
+        writer.flush().map_err(io_err)?;
+        let file = writer.get_ref();
+        let node_off = sections[SEC_NODES].0;
+        let mut streams = [
+            (Vec::with_capacity(1 << 20), node_off),
+            (
+                Vec::with_capacity(1 << 20),
+                node_off + remap.p_aligned() as u64 * 8,
+            ),
+        ];
+        let flush_stream = |stream: &mut (Vec<u8>, u64)| -> Result<()> {
+            if !stream.0.is_empty() {
+                file.write_all_at(&stream.0, stream.1).map_err(io_err)?;
+                stream.1 += stream.0.len() as u64;
+                stream.0.clear();
+            }
+            Ok(())
+        };
+        let mut wide_next = 0usize;
+        let mut evicted_to = 0usize;
+        for index in 0..old_count {
+            let (word, _) = partitioned_word(arena, index, remap, &mut wide_next);
+            let stream = &mut streams[usize::from(!remap.is_persistent(index))];
+            stream.0.extend_from_slice(&word.to_le_bytes());
+            if stream.0.len() >= 1 << 20 {
+                flush_stream(stream)?;
+            }
+            if index >= evicted_to + (1 << 20) {
+                arena.evict_nodes_range(evicted_to, index - (1 << 18));
+                evicted_to = index - (1 << 18);
+            }
+        }
+        // Alignment padding between the regions: inert leaves, as
+        // compaction pads its RAM region.
+        let pad_word = pack(Node::ErasedProof).unwrap().to_le_bytes();
+        for _ in remap.p()..remap.p_aligned() {
+            streams[0].0.extend_from_slice(&pad_word);
+            if streams[0].0.len() >= 1 << 20 {
+                flush_stream(&mut streams[0])?;
+            }
+        }
+        flush_stream(&mut streams[0])?;
+        flush_stream(&mut streams[1])?;
+        debug_assert_eq!(streams[0].1, node_off + remap.p_aligned() as u64 * 8);
+        debug_assert_eq!(streams[1].1, node_off + node_count as u64 * 8);
+        written = node_off + node_count as u64 * 8;
+        writer
+            .seek(SeekFrom::Start(written))
+            .map_err(io_err)?;
+    } else {
         let mut buf = Vec::with_capacity(1 << 20);
         for index in 0..node_count {
             let id = ExprId::from_raw(index as u32 + 1).unwrap();
@@ -607,11 +747,25 @@ pub(crate) fn write(
     }
     {
         let mut decls = File::open(&recorder.path).map_err(io_err)?;
-        let copied = std::io::copy(&mut decls, &mut writer).map_err(io_err)?;
-        if copied != recorder.bytes {
-            return Err(invalid("declaration stream changed while converting"));
+        if let Some(remap) = &remap {
+            // Rewrite every expression reference in the recorded stream
+            // under the partition remap (same byte length: fixed widths).
+            let mut bytes = Vec::with_capacity(recorder.bytes as usize);
+            std::io::Read::read_to_end(&mut decls, &mut bytes).map_err(io_err)?;
+            if bytes.len() as u64 != recorder.bytes {
+                return Err(invalid("declaration stream changed while converting"));
+            }
+            let remapped = remap_decl_stream(&bytes, recorder.count, remap)?;
+            debug_assert_eq!(remapped.len(), bytes.len());
+            writer.write_all(&remapped).map_err(io_err)?;
+            written += remapped.len() as u64;
+        } else {
+            let copied = std::io::copy(&mut decls, &mut writer).map_err(io_err)?;
+            if copied != recorder.bytes {
+                return Err(invalid("declaration stream changed while converting"));
+            }
+            written += copied;
         }
-        written += copied;
     }
     debug_assert_eq!(written, at);
     writer.flush().map_err(io_err)?;
@@ -622,6 +776,127 @@ pub(crate) fn write(
     file.write_all(&header.encode()).map_err(io_err)?;
     file.flush().map_err(io_err)?;
     Ok(())
+}
+
+/// Rewrite the recorded declaration stream under the partition remap.
+/// Mirrors the `Recorder` encoding field by field: only expression
+/// references change, so the output has the same length. Keep in sync
+/// with `Recorder::begin_const`/`inductive`/`recursor` and the reader's
+/// `Limits::inductive`/`recursor`.
+fn remap_decl_stream(bytes: &[u8], records: u64, remap: &CompactRemap) -> Result<Vec<u8>> {
+    struct Rewrite<'a> {
+        cursor: Cursor<'a>,
+        out: Vec<u8>,
+        remap: &'a CompactRemap,
+    }
+    impl Rewrite<'_> {
+        fn copy(&mut self, len: usize) -> Result<()> {
+            let slice = self.cursor.take(len)?;
+            self.out.extend_from_slice(slice);
+            Ok(())
+        }
+        fn u8(&mut self) -> Result<u8> {
+            let value = self.cursor.u8()?;
+            self.out.push(value);
+            Ok(value)
+        }
+        fn u16(&mut self) -> Result<u16> {
+            let value = self.cursor.u16()?;
+            self.out.extend_from_slice(&value.to_le_bytes());
+            Ok(value)
+        }
+        fn u32(&mut self) -> Result<u32> {
+            let value = self.cursor.u32()?;
+            self.out.extend_from_slice(&value.to_le_bytes());
+            Ok(value)
+        }
+        /// An expression reference: 0 stays 0 (absent), else remapped.
+        fn expr(&mut self) -> Result<()> {
+            let raw = self.cursor.u32()?;
+            let mapped = if raw == 0 {
+                0
+            } else if (raw as usize) <= self.remap.n() {
+                self.remap.map_raw(raw as usize - 1)
+            } else {
+                return Err(invalid("recorded declaration expression out of range"));
+            };
+            self.out.extend_from_slice(&mapped.to_le_bytes());
+            Ok(())
+        }
+        fn params(&mut self) -> Result<()> {
+            let len = self.u16()?;
+            self.copy(len as usize * 4)
+        }
+        fn recursor(&mut self) -> Result<()> {
+            self.u32()?; // name
+            self.expr()?; // type
+            self.u8()?; // k
+            self.copy(4)?; // num_minors
+            self.params()?;
+            for _ in 0..self.u32()? {
+                self.u32()?; // constructor
+                self.expr()?; // rule right-hand side
+                self.u32()?; // fields
+            }
+            Ok(())
+        }
+        fn inductive(&mut self) -> Result<()> {
+            self.u32()?; // name
+            self.expr()?; // type
+            self.copy(8)?; // num_params, num_indices
+            self.copy(4)?; // flags, is_unsafe, padding
+            self.params()?;
+            for _ in 0..self.u32()? {
+                self.u32()?; // constructor
+                self.expr()?; // constructor type
+                self.u32()?; // fields
+            }
+            for _ in 0..self.u32()? {
+                self.recursor()?;
+            }
+            Ok(())
+        }
+        fn record(&mut self) -> Result<()> {
+            let kind = self.u8()?;
+            self.u8()?; // flags
+            let params_len = self.u16()?;
+            self.u32()?; // name
+            self.expr()?; // type
+            self.expr()?; // value
+            self.copy(4)?; // line
+            self.copy(8)?; // aux
+            self.copy(params_len as usize * 4)?;
+            match kind {
+                DECL_INDUCTIVE => self.inductive(),
+                DECL_BLOCK => {
+                    for _ in 0..self.u32()? {
+                        self.inductive()?;
+                        self.u32()?; // nested count
+                    }
+                    for _ in 0..self.u32()? {
+                        self.recursor()?;
+                    }
+                    Ok(())
+                }
+                DECL_CONST | DECL_UNTRUSTED | DECL_THM | DECL_DEF | DECL_HEIGHT | DECL_QUOT => {
+                    Ok(())
+                }
+                _ => Err(invalid("recorded declaration kind out of range")),
+            }
+        }
+    }
+    let mut rewrite = Rewrite {
+        cursor: Cursor { bytes, at: 0 },
+        out: Vec::with_capacity(bytes.len()),
+        remap,
+    };
+    for _ in 0..records {
+        rewrite.record()?;
+    }
+    if rewrite.cursor.at != bytes.len() {
+        return Err(invalid("recorded declaration stream has trailing bytes"));
+    }
+    Ok(rewrite.out)
 }
 
 // ---------------------------------------------------------------------------
@@ -814,10 +1089,17 @@ fn pool_items<'a>(bytes: &'a [u8], count: u64, text: bool) -> Result<Vec<&'a [u8
 }
 
 /// Validate every packed node word's references, evicting each chunk of
-/// the node section behind the scan so validation does not pin the whole
-/// table in RSS. The kernel then faults pages back in as it reads them.
+/// the proof-only region behind the scan so validation does not pin the
+/// whole table in RSS. Persistent pages stay resident: checking reads
+/// them throughout, and the scan just faulted them in sequentially.
 #[cfg(target_os = "linux")]
-fn validate_nodes(base: *mut u8, node_off: usize, words: &[u8], limits: &Limits) -> Result<()> {
+fn validate_nodes(
+    base: *mut u8,
+    node_off: usize,
+    words: &[u8],
+    persistent: usize,
+    limits: &Limits,
+) -> Result<()> {
     const CHUNK_WORDS: usize = 1 << 21; // 16 MiB
     let total = words.len() / 8;
     let mut start = 0usize;
@@ -827,15 +1109,19 @@ fn validate_nodes(base: *mut u8, node_off: usize, words: &[u8], limits: &Limits)
             let word = u64::from_le_bytes(words[i * 8..i * 8 + 8].try_into().unwrap());
             validate_word(word, limits)?;
         }
-        // SAFETY: the range lies inside the node section of the mapping,
-        // whose bytes are unchanged (replay temporaries copy-on-write
-        // after validation), so dropped pages re-fault from the file.
-        unsafe {
-            libc::madvise(
-                base.add(node_off + start * 8).cast(),
-                (end - start) * 8,
-                libc::MADV_DONTNEED,
-            );
+        let evict_from = start.max(persistent);
+        if end > evict_from {
+            // SAFETY: the range lies inside the node section of the
+            // mapping, whose bytes are unchanged (replay temporaries
+            // copy-on-write after validation), so dropped pages
+            // re-fault from the file.
+            unsafe {
+                libc::madvise(
+                    base.add(node_off + evict_from * 8).cast(),
+                    (end - evict_from) * 8,
+                    libc::MADV_DONTNEED,
+                );
+            }
         }
         start = end;
     }
@@ -1027,6 +1313,12 @@ fn load_mapped(base: *mut u8, len: usize, kernel: &mut Kernel) -> Result<Loaded>
     if node_off % 4096 != 0 {
         return Err(invalid(".lbin node section is not page aligned"));
     }
+    // The persistent/proof boundary is a metadata page (1024 nodes), so
+    // node and metadata eviction ranges both start on page boundaries.
+    if header.persistent % 1024 != 0 || header.persistent >= limits.nodes.max(1) {
+        return Err(invalid(".lbin persistent boundary out of range"));
+    }
+    let persistent = header.persistent as usize;
 
     let names = pool_items(section(bytes, &header, SEC_NAMES)?, limits.names, true)?;
     let str_lits = pool_items(
@@ -1080,16 +1372,21 @@ fn load_mapped(base: *mut u8, len: usize, kernel: &mut Kernel) -> Result<Loaded>
         base,
         node_off as usize,
         &section(bytes, &header, SEC_NODES)?[..limits.nodes as usize * 8],
+        persistent,
         &limits,
     )?;
-    // Checking reads the node table sparsely; fault-around would pull in
+    // Checking reads proof nodes sparsely; fault-around would pull in
     // neighbouring proof pages that may never be read (the compacted
-    // NDJSON arena advises its proof region the same way).
-    // SAFETY: the range is the node section inside the mapping.
+    // NDJSON arena advises its proof region the same way). The dense
+    // persistent region keeps fault-around: its pages are read
+    // throughout checking and stay resident. The advice also splits
+    // the VMA at the boundary, so a persistent read cannot fault
+    // proof pages in around it.
+    // SAFETY: the range is the proof region of the node section.
     unsafe {
         libc::madvise(
-            base.add(node_off as usize).cast(),
-            header.sections[SEC_NODES].1 as usize,
+            base.add(node_off as usize + persistent * 8).cast(),
+            header.sections[SEC_NODES].1 as usize - persistent * 8,
             libc::MADV_RANDOM,
         );
     }
@@ -1116,7 +1413,14 @@ fn load_mapped(base: *mut u8, len: usize, kernel: &mut Kernel) -> Result<Loaded>
     // SAFETY: the node section was just validated inside the mapping,
     // whose ownership passes to the arena.
     let arena = unsafe {
-        Arena::from_external(base, len, node_off as usize, limits.nodes as usize, wide)
+        Arena::from_external(
+            base,
+            len,
+            node_off as usize,
+            limits.nodes as usize,
+            persistent,
+            wide,
+        )
     };
     kernel.set_arena(arena);
     kernel.set_format_v32(header.format_v32);
@@ -1136,9 +1440,27 @@ fn load_mapped(base: *mut u8, len: usize, kernel: &mut Kernel) -> Result<Loaded>
     // arena chunks. (The pages re-fault from the file if ever read again;
     // nothing writes them.)
     // SAFETY: the ranges lie inside the mapping, outside the node section
-    // whose tail padding holds registration temporaries.
+    // whose tail padding holds registration temporaries. The proof
+    // region inside the section is dropped too: replay may have faulted
+    // some of it in, and checking streams it back window by window.
+    // (Registration temporaries live past the node count, in the chunk
+    // padding, and are not touched.)
     unsafe {
         libc::madvise(base.cast(), node_off as usize, libc::MADV_DONTNEED);
+        if persistent > 0 {
+            // Whole pages only: `madvise` rounds the length up, and the
+            // page past the node count holds registration temporaries
+            // copy-on-written into the chunk padding, which
+            // `MADV_DONTNEED` would revert to the file's zero hole.
+            let proof_bytes = (limits.nodes as usize * 8 & !4095) - persistent * 8;
+            if proof_bytes > 0 {
+                libc::madvise(
+                    base.add(node_off as usize + persistent * 8).cast(),
+                    proof_bytes,
+                    libc::MADV_DONTNEED,
+                );
+            }
+        }
         let after_nodes = node_off as usize + header.sections[SEC_NODES].1 as usize;
         if after_nodes < len {
             libc::madvise(
@@ -1364,6 +1686,60 @@ mod tests {
         // The theorem value is the Pi type itself, not a proof of it.
         let bad = EXPORT.replace("\"value\":4", "\"value\":2");
         assert!(convert_and_check("bad", &bad).is_err());
+    }
+
+    #[test]
+    fn partitioned_round_trip_accepts_and_rejects() {
+        // Enough proof-only nodes (each theorem's lambda/bvar) for the
+        // converter to partition: persistent types first, proofs after
+        // the 1024-node boundary, references remapped.
+        let mut text = String::from(concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+        ));
+        for i in 0..40 {
+            text.push_str(&format!(
+                "{{\"in\":{},\"str\":{{\"pre\":0,\"str\":\"idP{i}\"}}}}\n",
+                i + 3
+            ));
+        }
+        text.push_str(concat!(
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"type\":0}}\n",
+            "{\"const\":{\"name\":1,\"us\":[]},\"ie\":1}\n",
+            "{\"forallE\":{\"binderInfo\":\"default\",\"body\":1,\"name\":2,\"type\":1},\"ie\":2}\n",
+        ));
+        for i in 0..40 {
+            let bvar = 3 + i * 2;
+            let lam = bvar + 1;
+            text.push_str(&format!("{{\"bvar\":0,\"ie\":{bvar}}}\n"));
+            text.push_str(&format!(
+                "{{\"ie\":{lam},\"lam\":{{\"binderInfo\":\"default\",\"body\":{bvar},\"name\":2,\"type\":1}}}}\n"
+            ));
+            text.push_str(&format!(
+                "{{\"thm\":{{\"all\":[{}],\"levelParams\":[],\"name\":{},\"type\":2,\"value\":{lam}}}}}\n",
+                i + 3,
+                i + 3
+            ));
+        }
+        let ndjson = temp_path("partitioned.ndjson");
+        let lbin = temp_path("partitioned.lbin");
+        std::fs::write(&ndjson, &text).unwrap();
+        let file = File::open(&ndjson).unwrap();
+        let len = file.metadata().unwrap().len();
+        assert_eq!(
+            crate::scheduler::convert_file(file, len, &lbin).unwrap(),
+            41
+        );
+        let bytes = std::fs::read(&lbin).unwrap();
+        let persistent = u64::from_le_bytes(bytes[248..256].try_into().unwrap());
+        assert_eq!(persistent, 1024, "node table is partitioned");
+        let file = File::open(&lbin).unwrap();
+        let len = file.metadata().unwrap().len();
+        assert_eq!(crate::scheduler::check_file(file, len).unwrap(), 41);
+        let _ = std::fs::remove_file(&ndjson);
+        let _ = std::fs::remove_file(&lbin);
     }
 
     #[test]

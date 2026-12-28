@@ -81,6 +81,10 @@ Arena 입력은 NDJSON 파일 그대로다. 세 가지 중 선택:
 
 - S0: 설계 + 베이스라인 재현 (이 문서)
 - S1: 변환기 NDJSON→.lbin + 제로카피 리더, 판정 동등성 검증
-- S2: 증명 스트리밍 + MADV 해제, RSS 측정
+- S2: 증명 스트리밍 + MADV 해제, RSS 측정 (완료: 포맷 v2가 변환 시
+  liveness 분류로 노드 테이블을 persistent/proof-only로 분리 기록하고
+  참조를 remap한다. 검사 시 persistent 구간만 상주, proof 구간은
+  기존 스케줄러 윈도우 eviction으로 스트리밍. init/std t4 RSS가
+  NDJSON compact 경로와 동등해짐: init 189→156MiB, std 270→208MiB)
 - S3: BitVec/UInt 네이티브 연산 + 섀도 검증
 - S4: 게이트 전체 + PR

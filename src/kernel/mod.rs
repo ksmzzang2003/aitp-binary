@@ -20,7 +20,7 @@ use std::sync::Arc;
 use crate::{
     arena::{
         expr::{ExprId, Node},
-        interner::Arena,
+        interner::{Arena, CompactRemap},
         name::{Name, Params},
     },
     environment::{Constant, DenseExprMap, DenseHeightMap, Environment},
@@ -2120,37 +2120,17 @@ impl Kernel {
         self.long_edge_bits = Some(bits);
     }
 
-    /// Separate persistent expressions (types, unfoldable definitions,
-    /// inductives, recursors) into a compact RAM region `[0..p_aligned)` and
-    /// proof-only expressions into a file-backed evictable region `[p_aligned..)`
-    /// before freezing the seed for parallel checking.
-    pub(crate) fn compact_arena(&mut self, tasks: &mut [Task]) {
-        let min_nodes = crate::arena::interner::compact_min_nodes();
-        let total_exprs = self.arena.checkpoint()
-            + self.susz_ctx.as_ref().map_or(0, |c| c.total_proof_exprs());
-        // For huge lazy `.susz` inputs (>=80M MAIN nodes, e.g. flt / rh-alpoge),
-        // keeping the entire MAIN slab file-backed avoids pinning >1 GB of
-        // persistent nodes into non-evictable anonymous RAM and avoids extra
-        // re-faults on proof-only lemmas.
-        let susz_skip_compact = self.susz_ctx.as_ref().is_some_and(|c| {
-            !c.can_remap() || self.arena.checkpoint() >= 80_000_000
-        });
-        if self.arena.is_external()
-            || !self.arena.is_unindexed_base()
-            || total_exprs < min_nodes
-            || self.arena.checkpoint() < min_nodes
-            || susz_skip_compact
-            || self.ndjson_ctx.is_some()
-        {
-            self.referenced_names = None;
-            self.long_edge_bits = None;
-            return;
-        }
-        // Drop redundant loader maps before allocating the remap table to keep
-        // peak RSS during compaction below the check budget.
-        self.env_len = self.env.len();
-        let old_env = std::mem::take(&mut self.env);
-        let old_heights = std::mem::take(&mut self.heights);
+    /// Roots of the persistent set: types and unfoldable values of
+    /// referenced constants, inductives/quotients/recursors and special
+    /// kernel constants unconditionally, and referenced deferred task
+    /// types. Everything else reachable only from a proof is proof-only.
+    /// Consumes the loader's referenced-name and long-edge bitsets.
+    /// Shared by arena compaction and the `.lbin` converter's
+    /// persistent/proof partition, so both classify identically.
+    fn persistent_roots(
+        &mut self,
+        tasks: &[Task],
+    ) -> (Vec<ExprId>, Option<Vec<u64>>) {
         let ref_bits = self.referenced_names.take();
         let is_ref = |raw: usize| -> bool {
             match &ref_bits {
@@ -2248,6 +2228,77 @@ impl Kernel {
         }
         drop(ref_bits);
         let pre_long_edges = self.long_edge_bits.take();
+        (roots, pre_long_edges)
+    }
+
+    /// The persistent/proof partition for writing this loaded export as
+    /// `.lbin`: the same liveness classification compaction uses, but
+    /// only the remap — the converter writes nodes in partitioned order
+    /// instead of copying the arena into split slabs. `None` (write the
+    /// table as loaded) when the arena is not an unindexed base or the
+    /// proof-only share is too small to stream. The alignment is one
+    /// metadata page (1024 nodes), not a whole arena chunk: the file
+    /// layout needs only page-aligned eviction boundaries.
+    pub(crate) fn lbin_partition(&mut self) -> Option<CompactRemap> {
+        if self.arena.is_external()
+            || !self.arena.is_unindexed_base()
+            || self.arena.checkpoint() < 32
+        {
+            self.referenced_names = None;
+            self.long_edge_bits = None;
+            return None;
+        }
+        let tasks = std::mem::take(&mut self.tasks);
+        let (roots, pre_long_edges) = self.persistent_roots(&tasks);
+        self.tasks = tasks;
+        let remap = self.arena.mark_persistent(&roots, pre_long_edges, 1024)?;
+        (remap.p() > 0 && remap.q() >= 8).then_some(remap)
+    }
+
+    /// Fill persistent metadata of a partitioned `.lbin` arena before
+    /// workers start, as compaction does for its RAM region: workers
+    /// then never fault metadata (or the persistent nodes under it)
+    /// lazily in scattered order. Proof metadata stays lazy and
+    /// evictable behind the checking window.
+    pub(crate) fn fill_external_persistent_metas(&self) {
+        if self.arena.is_external() && self.arena.evict_start_ie() > 0 {
+            self.arena
+                .fill_base_metas_parallel(0, self.arena.evict_start_ie());
+        }
+    }
+
+    /// Separate persistent expressions (types, unfoldable definitions,
+    /// inductives, recursors) into a compact RAM region `[0..p_aligned)` and
+    /// proof-only expressions into a file-backed evictable region `[p_aligned..)`
+    /// before freezing the seed for parallel checking.
+    pub(crate) fn compact_arena(&mut self, tasks: &mut [Task]) {
+        let min_nodes = crate::arena::interner::compact_min_nodes();
+        let total_exprs = self.arena.checkpoint()
+            + self.susz_ctx.as_ref().map_or(0, |c| c.total_proof_exprs());
+        // For huge lazy `.susz` inputs (>=80M MAIN nodes, e.g. flt / rh-alpoge),
+        // keeping the entire MAIN slab file-backed avoids pinning >1 GB of
+        // persistent nodes into non-evictable anonymous RAM and avoids extra
+        // re-faults on proof-only lemmas.
+        let susz_skip_compact = self.susz_ctx.as_ref().is_some_and(|c| {
+            !c.can_remap() || self.arena.checkpoint() >= 80_000_000
+        });
+        if self.arena.is_external()
+            || !self.arena.is_unindexed_base()
+            || total_exprs < min_nodes
+            || self.arena.checkpoint() < min_nodes
+            || susz_skip_compact
+            || self.ndjson_ctx.is_some()
+        {
+            self.referenced_names = None;
+            self.long_edge_bits = None;
+            return;
+        }
+        // Drop redundant loader maps before allocating the remap table to keep
+        // peak RSS during compaction below the check budget.
+        self.env_len = self.env.len();
+        let old_env = std::mem::take(&mut self.env);
+        let old_heights = std::mem::take(&mut self.heights);
+        let (roots, pre_long_edges) = self.persistent_roots(tasks);
         let compact_res = std::thread::scope(|scope| {
             scope.spawn(move || {
                 drop(old_env);
@@ -2332,6 +2383,12 @@ impl Kernel {
         }
         if arena.evict_start_ie() == 0 {
             arena.evict_checked_range(524_288, arena.checkpoint());
+        } else if arena.is_external() {
+            // Partitioned `.lbin`: drop proof pages faulted in during
+            // replay/classification so checking starts with only the
+            // persistent region resident; proof windows fault in (and
+            // are evicted) as the scheduler claims them.
+            arena.evict_checked_range(arena.evict_start_ie(), arena.checkpoint());
         }
         let arena = Arc::new(arena);
         self.arena = Arena::overlay(arena.clone());
