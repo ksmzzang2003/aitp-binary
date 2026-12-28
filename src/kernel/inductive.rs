@@ -591,6 +591,22 @@ impl Kernel {
         any_recursive: bool,
         k_empty: bool,
     ) -> Result<()> {
+        let recorded = self.lbin_begin(|recorder, line| {
+            recorder.begin_inductive(&decl, line)
+        });
+        let result =
+            self.register_prechecked_simple_inductive_inner(decl, level, any_recursive, k_empty);
+        self.lbin_finish(recorded, result.is_ok());
+        result
+    }
+
+    fn register_prechecked_simple_inductive_inner(
+        &mut self,
+        decl: SimpleInductive,
+        level: Univ,
+        any_recursive: bool,
+        k_empty: bool,
+    ) -> Result<()> {
         let p = decl.num_params;
         let n = decl.num_indices;
         let m = decl.constructors.len();
@@ -1555,7 +1571,16 @@ impl Kernel {
         Ok(())
     }
 
-    pub(crate) fn add_simple_inductive(&mut self, mut decl: SimpleInductive) -> Result<()> {
+    pub(crate) fn add_simple_inductive(&mut self, decl: SimpleInductive) -> Result<()> {
+        let recorded = self.lbin_begin(|recorder, line| {
+            recorder.begin_inductive(&decl, line)
+        });
+        let result = self.add_simple_inductive_recorded(decl);
+        self.lbin_finish(recorded, result.is_ok());
+        result
+    }
+
+    fn add_simple_inductive_recorded(&mut self, mut decl: SimpleInductive) -> Result<()> {
         let _frame = crate::diag::enter(crate::diag::Phase::Inductive, decl.ty.raw(), 0);
         let unsafe_names = decl.is_unsafe.then(|| {
             let mut names = vec![decl.name];

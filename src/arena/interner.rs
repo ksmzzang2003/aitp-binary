@@ -721,6 +721,8 @@ unsafe impl<T: Sync> Sync for Chunked<T> {}
 
 const CHUNK_BITS: u32 = 18;
 const CHUNK: usize = 1 << CHUNK_BITS;
+/// Nodes per arena chunk (`.lbin` pads its node section to this).
+pub(crate) const CHUNK_NODES: usize = CHUNK;
 
 impl<T> Default for Chunked<T> {
     fn default() -> Self {
@@ -1500,6 +1502,13 @@ pub struct Arena {
     /// (`0` for a single file-backed slab; `p_aligned` after persistent/proof
     /// compaction so `[0..evict_start_ie)` stays resident in RAM).
     evict_start_ie: usize,
+    /// The node table is an `.lbin` file mapping read in place: never
+    /// compact it into heap slabs (that would copy the table the format
+    /// exists to avoid copying).
+    external: bool,
+    /// Node count of the `.lbin` table (`external` only): eviction never
+    /// drops pages past it, where replay temporaries live in the padding.
+    external_len: usize,
 }
 
 // SAFETY: `base_ptrs`/`base_meta_flat`/`base_side_flat` only point into the
@@ -1529,6 +1538,8 @@ impl Default for Arena {
             unindexed: false,
             temp_start: 0,
             evict_start_ie: 0,
+            external: false,
+            external_len: 0,
         }
     }
 }
@@ -1693,6 +1704,62 @@ impl Arena {
         }
     }
 
+    /// A base arena whose node table is the `.lbin` node section inside
+    /// the file mapping `base..base+bytes` at byte offset `node_off`:
+    /// chunks point straight into the mapping, so no heap copy of the
+    /// table exists. The mapping is private read/write, so appending
+    /// temporaries past `count` copy-on-write only the tail pages, and
+    /// the whole section stays evictable like a file-backed slab.
+    /// Metadata starts uncomputed, as after the parallel loader.
+    ///
+    /// # Safety
+    /// `base..base+bytes` must be a live mapping whose node section holds
+    /// `count` initialized packed words at `node_off`; ownership of the
+    /// mapping passes to the arena (it is unmapped on drop).
+    #[cfg(target_os = "linux")]
+    pub(crate) unsafe fn from_external(
+        base: *mut u8,
+        bytes: usize,
+        node_off: usize,
+        count: usize,
+        wide: Box<WideStore>,
+    ) -> Self {
+        let chunks = count.div_ceil(CHUNK);
+        // SAFETY: the caller guarantees the node section is initialized.
+        let node_ptr = unsafe { base.add(node_off) } as *const u64;
+        let ptrs = (0..chunks)
+            .map(|chunk| unsafe { node_ptr.add(chunk * CHUNK) })
+            .collect();
+        let mut arena = Self {
+            nodes: Chunked {
+                chunks: Vec::new(),
+                bulk_slabs: vec![BulkSlab {
+                    ptr: base,
+                    bytes,
+                    file_backed: true,
+                    evictable: true,
+                    file_offset: node_off,
+                }],
+                bulk_chunks: chunks,
+                ptrs,
+                len: count,
+            },
+            wide,
+            unindexed: true,
+            external: true,
+            external_len: count,
+            ..Self::default()
+        };
+        arena.metas.extend_uncomputed(count);
+        arena
+    }
+
+    /// Whether the node table is an `.lbin` mapping read in place.
+    #[inline]
+    pub(crate) fn is_external(&self) -> bool {
+        self.external
+    }
+
     /// Read this unlayered arena's own nodes the way an overlay reads its
     /// base's, without a call per node. For the passes over all nodes once
     /// loading is done: nothing may be appended or truncated afterwards.
@@ -1824,6 +1891,9 @@ impl Arena {
         roots: &[ExprId],
         pre_long_edges: Option<Vec<u64>>,
     ) -> Option<(CompactRemap, usize, usize, Box<dyn std::any::Any + Send>)> {
+        if self.external {
+            return None;
+        }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (roots, pre_long_edges);
@@ -2414,7 +2484,10 @@ impl Arena {
             {
                 let base_ie = self.evict_start_ie;
                 let s_ie = start_ie.max(base_ie);
-                let limit = (self.nodes.bulk_chunks * CHUNK).min(self.nodes.len);
+                let mut limit = (self.nodes.bulk_chunks * CHUNK).min(self.nodes.len);
+                if self.external {
+                    limit = limit.min(self.external_len);
+                }
                 let e_ie = end_ie.min(limit);
                 if e_ie > s_ie {
                     let lo = ((s_ie - base_ie) * 8).next_multiple_of(4096);

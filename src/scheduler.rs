@@ -99,7 +99,90 @@ pub fn check(mut input: impl BufRead + Send) -> Result<usize> {
     let _monitor = crate::attribution::start();
     crate::sampler::start();
     crate::profiler::start();
-    let result = check_inner(&mut input);
+    let result = check_inner(&mut input, None);
+    crate::profiler::finish();
+    crate::sampler::finish();
+    result
+}
+
+/// Side file holding the recorded declaration stream during conversion.
+fn decl_temp_path(out: &std::path::Path) -> std::path::PathBuf {
+    let mut path = out.as_os_str().to_owned();
+    path.push(".decls.tmp");
+    std::path::PathBuf::from(path)
+}
+
+fn start_lbin_recording(kernel: &mut Kernel, out: &std::path::Path) -> Result<()> {
+    kernel.start_lbin_recording(crate::reader::lbin::Recorder::new(decl_temp_path(out))?);
+    Ok(())
+}
+
+fn finish_lbin_convert(
+    kernel: &mut Kernel,
+    count: usize,
+    orig_size: u64,
+    out: &std::path::Path,
+) -> Result<usize> {
+    let recorder = kernel
+        .take_lbin_recorder()
+        .ok_or_else(|| Error::new("declaration recording was not started".into()))?;
+    crate::reader::lbin::write(kernel, recorder, count, orig_size, out)?;
+    Ok(count)
+}
+
+/// Convert an NDJSON export file to `.lbin` at `out`, reusing the
+/// parallel loader when it applies and the sequential reader otherwise.
+/// Declarations are recorded as the loader registers them; their checks
+/// are deferred to whoever reads the `.lbin` (inline inductive/quotient
+/// verification still runs during loading, as it does for NDJSON).
+#[cfg(unix)]
+pub fn convert_file(mut file: std::fs::File, file_len: u64, out: &std::path::Path) -> Result<usize> {
+    use std::io::{BufReader, Seek, SeekFrom};
+    use std::os::unix::fs::FileExt;
+
+    crate::sampler::start();
+    crate::profiler::start();
+    let result = (|| -> Result<usize> {
+        let mut magic = [0u8; 8];
+        if file_len >= 8 && file.read_exact_at(&mut magic, 0).is_ok() {
+            if &magic == b"SUSZ\r\n\x1a\n" || &magic == crate::reader::lbin::MAGIC {
+                return Err(Error::new(
+                    "unsupported: only NDJSON exports convert to .lbin".into(),
+                ));
+            }
+        }
+        if file_len >= FAST_SCAN_MIN {
+            let threads = std::env::var("AITP_THREADS")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or_else(|| default_threads(file_len as usize, false))
+                .max(1);
+            let mut kernel = Kernel::default();
+            kernel.disable_arena_index();
+            kernel.defer_checks();
+            start_lbin_recording(&mut kernel, out)?;
+            match crate::reader::parallel_ndjson::load_parallel_file(
+                &file,
+                file_len,
+                &mut kernel,
+                threads,
+            )? {
+                Some(count) => return finish_lbin_convert(&mut kernel, count, file_len, out),
+                None => {
+                    // The parallel loader declined before registering
+                    // anything; its recorder side file is removed on drop.
+                    drop(kernel);
+                    file.seek(SeekFrom::Start(0))
+                        .map_err(|err| Error::new(err.to_string()))?;
+                }
+            }
+        }
+        let buf_cap = usize::try_from(file_len).unwrap_or(64 * 1024).clamp(4096, 64 * 1024);
+        check_inner(
+            &mut BufReader::with_capacity(buf_cap, file),
+            Some((out, file_len)),
+        )
+    })();
     crate::profiler::finish();
     crate::sampler::finish();
     result
@@ -120,6 +203,36 @@ pub fn check_file(mut file: std::fs::File, file_len: u64) -> Result<usize> {
     crate::profiler::start();
     let result = (|| -> Result<usize> {
         let mut magic = [0u8; 8];
+        if file_len >= 8
+            && file.read_exact_at(&mut magic, 0).is_ok()
+            && &magic == crate::reader::lbin::MAGIC
+        {
+            #[cfg(target_os = "linux")]
+            {
+                let mut kernel = Kernel::default();
+                let loaded = crate::reader::lbin::load(&file, file_len, &mut kernel)?;
+                let threads_env = std::env::var("AITP_THREADS")
+                    .ok()
+                    .and_then(|value| value.parse::<usize>().ok());
+                let threads = threads_env
+                    .unwrap_or_else(|| default_threads(loaded.orig_size as usize, load_only()))
+                    .max(1);
+                let adaptive_threads =
+                    if threads_env.is_none() && threads == 1 && loaded.orig_size >= (512 << 10) {
+                        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+                    } else {
+                        1
+                    };
+                let tasks = kernel.take_tasks();
+                if let Some(failure) = check_tasks(&mut kernel, tasks, threads, adaptive_threads)
+                {
+                    return Err(failure);
+                }
+                return Ok(loaded.count);
+            }
+            #[cfg(not(target_os = "linux"))]
+            return Err(Error::new("unsupported: .lbin reading needs Linux".into()));
+        }
         if file_len >= 8
             && file.read_exact_at(&mut magic, 0).is_ok()
             && &magic == b"SUSZ\r\n\x1a\n"
@@ -187,7 +300,7 @@ pub fn check_file(mut file: std::fs::File, file_len: u64) -> Result<usize> {
             }
         }
         let buf_cap = usize::try_from(file_len).unwrap_or(64 * 1024).clamp(4096, 64 * 1024);
-        check_inner(&mut BufReader::with_capacity(buf_cap, file))
+        check_inner(&mut BufReader::with_capacity(buf_cap, file), None)
     })();
     crate::profiler::finish();
     crate::sampler::finish();
@@ -196,10 +309,23 @@ pub fn check_file(mut file: std::fs::File, file_len: u64) -> Result<usize> {
 
 // Share one copy of the loading and checking pipeline across all reader types;
 // I/O happens in buffered blocks, so dynamic dispatch stays off the hot path.
-fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
+fn check_inner(
+    mut input: &mut (dyn BufRead + Send),
+    convert: Option<(&std::path::Path, u64)>,
+) -> Result<usize> {
     {
         let head = input.fill_buf().map_err(|err| Error::new(err.to_string()))?;
+        if head.starts_with(crate::reader::lbin::MAGIC) {
+            return Err(Error::new(
+                "unsupported: .lbin input must be a regular file".into(),
+            ));
+        }
         if head.starts_with(b"SUSZ\r\n\x1a\n") {
+            if convert.is_some() {
+                return Err(Error::new(
+                    "unsupported: only NDJSON exports convert to .lbin".into(),
+                ));
+            }
             let hint = usize::try_from(SIZE_HINT.load(std::sync::atomic::Ordering::Relaxed))
                 .unwrap_or(0);
             let mut bytes = Vec::with_capacity(hint);
@@ -226,6 +352,11 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
             .map_err(|err| Error::new(err.to_string()))?
             == 0
         {
+            if let Some((out, orig_size)) = convert {
+                let mut kernel = Kernel::default();
+                start_lbin_recording(&mut kernel, out)?;
+                return finish_lbin_convert(&mut kernel, 0, orig_size, out);
+            }
             return Ok(0);
         }
         line += 1;
@@ -250,14 +381,18 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
     } else {
         1
     };
-    let use_unindexed = unindexed_by_default(threads, size >= (16 << 20), load_only());
+    let use_unindexed =
+        convert.is_some() || unindexed_by_default(threads, size >= (16 << 20), load_only());
     if use_unindexed {
         kernel.disable_arena_index();
     } else if size >= 4096 {
         kernel.reserve_nodes(usize::try_from(size / BYTES_PER_NODE).unwrap_or(usize::MAX));
     }
-    if threads > 1 || adaptive_threads > 1 || use_unindexed {
+    if convert.is_some() || threads > 1 || adaptive_threads > 1 || use_unindexed {
         kernel.defer_checks();
+    }
+    if let Some((out, _)) = convert {
+        start_lbin_recording(&mut kernel, out)?;
     }
     let mut count = 0;
     // lean4export 3.1 exports may start with a UTF-8 BOM; the official
@@ -583,6 +718,9 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
         crate::attribution::memory(serde_json::json!({"event":"reader", "export":export.profile_memory()}));
         drop(export);
         drop(load_span);
+        if let Some((out, orig_size)) = convert {
+            return finish_lbin_convert(&mut kernel, count, orig_size, out);
+        }
         // For measuring loading alone (only enabled with `--features unsafe-skip-checks`).
         if load_only() {
             return Ok(count);
@@ -600,6 +738,9 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
                 .add(decl)
                 .map_err(|err| err.with_prefix(&format!("line {number}: ")))?;
             count += 1;
+        }
+        if let Some((out, orig_size)) = convert {
+            return finish_lbin_convert(&mut kernel, count, orig_size, out);
         }
     }
     Ok(count)

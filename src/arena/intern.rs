@@ -138,6 +138,18 @@ impl StrInterner {
         self.base_len + self.values.len() as u32
     }
 
+    /// A fresh table holding `strs` under IDs `0..strs.len()` in order.
+    /// The caller guarantees they are distinct (`.lbin` table install).
+    pub(crate) fn from_strs(strs: &[&str]) -> Self {
+        let mut table = Self::new();
+        table.reserve(strs.len());
+        for (index, value) in strs.iter().enumerate() {
+            let id = table.intern(value);
+            debug_assert_eq!(id, index as u32);
+        }
+        table
+    }
+
     pub(crate) fn is_fresh(&self) -> bool {
         self.base.is_none() && self.values.is_empty()
     }
@@ -452,7 +464,7 @@ impl<T: ?Sized + Eq + Hash + 'static> Interner<T> {
         }
     }
 
-    fn len(&self) -> u32 {
+    pub(crate) fn len(&self) -> u32 {
         self.base_len + self.values.len() as u32
     }
 
@@ -555,6 +567,52 @@ pub(crate) fn freeze<T: ?Sized + Eq + Hash + 'static>(
         *table = Interner::overlay(frozen.clone());
         frozen
     })
+}
+
+/// Every value in this thread's table, in ID order (`.lbin` snapshot).
+pub(crate) fn snapshot<T: ?Sized + Eq + Hash + 'static>(
+    table: &'static std::thread::LocalKey<RefCell<Interner<T>>>,
+) -> Vec<&'static T> {
+    table.with(|table| {
+        let table = table.borrow();
+        (0..table.len()).map(|id| table.get(id)).collect()
+    })
+}
+
+/// Replace this thread's table with one holding `values` under IDs
+/// `0..values.len()` in order (`.lbin` install; values must be distinct).
+pub(crate) fn install_exact<T: ?Sized + Eq + Hash + 'static>(
+    table: &'static std::thread::LocalKey<RefCell<Interner<T>>>,
+    values: &[&T],
+    leak: impl Fn(&T) -> &'static T,
+) {
+    table.with(|table| {
+        let mut fresh = Interner::new();
+        for (index, value) in values.iter().enumerate() {
+            let id = fresh.intern(*value, |v| leak(v));
+            debug_assert_eq!(id, index as u32);
+        }
+        *table.borrow_mut() = fresh;
+    });
+}
+
+/// Every string in this thread's table, in ID order (`.lbin` snapshot).
+pub(crate) fn snapshot_str(
+    table: &'static std::thread::LocalKey<RefCell<StrInterner>>,
+) -> Vec<&'static str> {
+    table.with(|table| {
+        let table = table.borrow();
+        (0..table.len()).map(|id| table.get(id)).collect()
+    })
+}
+
+/// Replace this thread's string table with one holding `strs` under IDs
+/// `0..strs.len()` in order (`.lbin` install; strings must be distinct).
+pub(crate) fn install_str_exact(
+    table: &'static std::thread::LocalKey<RefCell<StrInterner>>,
+    strs: &[&str],
+) {
+    table.with(|table| *table.borrow_mut() = StrInterner::from_strs(strs));
 }
 
 /// Make this thread's table a layer over a frozen one.

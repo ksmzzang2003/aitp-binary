@@ -448,6 +448,11 @@ pub struct Kernel {
     inductive_infos: Arc<HashMap<Name, inductive::InductiveInfo>>,
     /// Export format 3.2.0 (Lean 4.38+ kernel logic renovation).
     format_v32: bool,
+    /// `.lbin` conversion: declaration stream being recorded, if any.
+    /// Nested registrations (an inductive's type/constructors/recursor)
+    /// are suppressed while their outer record is open.
+    lbin_recorder: Option<Box<crate::reader::lbin::Recorder>>,
+    lbin_suppress: u32,
 }
 
 impl Kernel {
@@ -457,6 +462,59 @@ impl Kernel {
 
     pub(crate) fn is_format_v32(&self) -> bool {
         self.format_v32
+    }
+
+    /// Replace the arena (`.lbin` reader: the node table is the mapping).
+    pub(crate) fn set_arena(&mut self, arena: Arena) {
+        self.arena = arena;
+    }
+
+    pub(crate) fn arena_is_external(&self) -> bool {
+        self.arena.is_external()
+    }
+
+    /// Start recording registered declarations for `.lbin` conversion.
+    pub(crate) fn start_lbin_recording(
+        &mut self,
+        recorder: crate::reader::lbin::Recorder,
+    ) {
+        self.lbin_recorder = Some(Box::new(recorder));
+        self.lbin_suppress = 0;
+    }
+
+    pub(crate) fn take_lbin_recorder(
+        &mut self,
+    ) -> Option<crate::reader::lbin::Recorder> {
+        self.lbin_recorder.take().map(|recorder| *recorder)
+    }
+
+    /// Open a declaration record: `encode` writes it into the recorder's
+    /// pending buffer and nested registrations are suppressed until
+    /// [`Self::lbin_finish`]. Returns whether a record was opened.
+    pub(crate) fn lbin_begin(
+        &mut self,
+        encode: impl FnOnce(&mut crate::reader::lbin::Recorder, usize),
+    ) -> bool {
+        if self.lbin_suppress > 0 {
+            return false;
+        }
+        let Some(recorder) = &mut self.lbin_recorder else {
+            return false;
+        };
+        encode(recorder, self.line);
+        self.lbin_suppress = 1;
+        true
+    }
+
+    /// Close a record opened by [`Self::lbin_begin`], keeping it only
+    /// when the registration succeeded.
+    pub(crate) fn lbin_finish(&mut self, recorded: bool, ok: bool) {
+        if recorded {
+            self.lbin_suppress = 0;
+            if let Some(recorder) = &mut self.lbin_recorder {
+                recorder.finish(ok);
+            }
+        }
     }
 
     /// The recursor registered for `name`, if any.
@@ -495,7 +553,21 @@ impl Kernel {
         };
         let ty = self.arena.lower(ty);
         let value = value.map(|expr| self.arena.lower(expr));
-        self.add_lowered(name, params, ty, value, unfold, theorem)
+        let recorded = self.lbin_begin(|recorder, line| {
+            recorder.begin_const(
+                crate::reader::lbin::DECL_CONST,
+                u8::from(unfold) | u8::from(theorem) << 1,
+                name,
+                &params,
+                ty,
+                value,
+                line,
+                0,
+            )
+        });
+        let result = self.add_lowered(name, params, ty, value, unfold, theorem);
+        self.lbin_finish(recorded, result.is_ok());
+        result
     }
 
     fn open_local(&mut self, ty: ExprId, value: Option<ExprId>) -> ExprId {
@@ -508,6 +580,10 @@ impl Kernel {
         if height == 0 {
             return;
         }
+        let recorded = self.lbin_begin(|recorder, line| {
+            recorder.begin_height(name, height, line)
+        });
+        self.lbin_finish(recorded, true);
         let h = height.min(u64::from(u32::MAX)) as u32;
         Arc::make_mut(&mut self.heights).insert(name, h);
         if let Some(slot) = self.local_fast.get_mut(name.raw() as usize)
@@ -615,6 +691,30 @@ impl Kernel {
         ty: ExprId,
         val: ExprId,
     ) -> Result<()> {
+        let recorded = self.lbin_begin(|recorder, line| {
+            recorder.begin_const(
+                crate::reader::lbin::DECL_THM,
+                0,
+                name,
+                &params,
+                ty,
+                Some(val),
+                line,
+                0,
+            )
+        });
+        let result = self.add_deferred_thm_inner(name, params, ty, val);
+        self.lbin_finish(recorded, result.is_ok());
+        result
+    }
+
+    fn add_deferred_thm_inner(
+        &mut self,
+        name: Name,
+        params: Params,
+        ty: ExprId,
+        val: ExprId,
+    ) -> Result<()> {
         debug_assert!(self.defer);
         let idx = name.raw() as usize;
         if self.env.contains_key(&name) {
@@ -693,6 +793,34 @@ impl Kernel {
     /// [`Self::seed`] so loading 200K+ defs avoids random arena DRAM reads.
     /// `check_native` is only true for names starting with `"s3:Nat"`.
     pub(crate) fn add_deferred_def(
+        &mut self,
+        name: Name,
+        params: Params,
+        ty: ExprId,
+        val: ExprId,
+        safety: u8,
+        height: u64,
+        check_native: bool,
+    ) -> Result<()> {
+        let recorded = self.lbin_begin(|recorder, line| {
+            recorder.begin_const(
+                crate::reader::lbin::DECL_DEF,
+                safety | u8::from(check_native) << 2,
+                name,
+                &params,
+                ty,
+                Some(val),
+                line,
+                height,
+            )
+        });
+        let result =
+            self.add_deferred_def_inner(name, params, ty, val, safety, height, check_native);
+        self.lbin_finish(recorded, result.is_ok());
+        result
+    }
+
+    fn add_deferred_def_inner(
         &mut self,
         name: Name,
         params: Params,
@@ -915,6 +1043,32 @@ impl Kernel {
         theorem: bool,
     ) -> Result<()> {
         let params = params.into();
+        let recorded = self.lbin_begin(|recorder, line| {
+            recorder.begin_const(
+                crate::reader::lbin::DECL_CONST,
+                u8::from(unfold) | u8::from(theorem) << 1,
+                name,
+                &params,
+                ty,
+                value,
+                line,
+                0,
+            )
+        });
+        let result = self.add_declaration_inner(name, params, ty, value, unfold, theorem);
+        self.lbin_finish(recorded, result.is_ok());
+        result
+    }
+
+    fn add_declaration_inner(
+        &mut self,
+        name: Name,
+        params: Params,
+        ty: ExprId,
+        value: Option<ExprId>,
+        unfold: bool,
+        theorem: bool,
+    ) -> Result<()> {
         if !self.defer {
             return self.add_lowered(name, params, ty, value, unfold, theorem);
         }
@@ -1679,6 +1833,31 @@ impl Kernel {
         unsafe_definition: bool,
     ) -> Result<()> {
         let params = params.into();
+        let recorded = self.lbin_begin(|recorder, line| {
+            recorder.begin_const(
+                crate::reader::lbin::DECL_UNTRUSTED,
+                u8::from(unsafe_definition),
+                name,
+                &params,
+                ty,
+                value,
+                line,
+                0,
+            )
+        });
+        let result = self.add_untrusted_inner(name, params, ty, value, unsafe_definition);
+        self.lbin_finish(recorded, result.is_ok());
+        result
+    }
+
+    fn add_untrusted_inner(
+        &mut self,
+        name: Name,
+        params: Params,
+        ty: ExprId,
+        value: Option<ExprId>,
+        unsafe_definition: bool,
+    ) -> Result<()> {
         if self.defer {
             self.check_new_name(name, &params)?;
             let order = self.register(name, params, ty, None, false, false);
@@ -1956,7 +2135,8 @@ impl Kernel {
         let susz_skip_compact = self.susz_ctx.as_ref().is_some_and(|c| {
             !c.can_remap() || self.arena.checkpoint() >= 80_000_000
         });
-        if !self.arena.is_unindexed_base()
+        if self.arena.is_external()
+            || !self.arena.is_unindexed_base()
             || total_exprs < min_nodes
             || self.arena.checkpoint() < min_nodes
             || susz_skip_compact

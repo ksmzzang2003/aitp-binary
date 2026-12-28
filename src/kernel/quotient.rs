@@ -70,9 +70,32 @@ impl Kernel {
         params: impl Into<crate::arena::name::Params>,
         ty: ExprId,
     ) -> Result<()> {
+        let params = params.into();
+        let kind_code = match kind {
+            "type" => Some(0),
+            "ctor" => Some(1),
+            "lift" => Some(2),
+            "ind" => Some(3),
+            _ => None,
+        };
+        let recorded = kind_code.is_some_and(|code| {
+            self.lbin_begin(|recorder, line| {
+                recorder.begin_const(
+                    crate::reader::lbin::DECL_QUOT,
+                    code,
+                    name,
+                    &params,
+                    ty,
+                    None,
+                    line,
+                    0,
+                )
+            })
+        });
         #[cfg(feature = "attribution")]
         let span = crate::attribution::begin(self.line, name.as_str(), "quotient", "quotient", self);
-        let result = self.add_quotient_inner(kind, name, params.into(), ty);
+        let result = self.add_quotient_inner(kind, name, params, ty);
+        self.lbin_finish(recorded, result.is_ok());
         #[cfg(feature = "attribution")]
         if let Some(span) = span {
             span.finish(if result.is_ok() { "ok" } else { "error" }, self.checkpoint(), || self.profile_tables());

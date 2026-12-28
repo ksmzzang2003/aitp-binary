@@ -1,5 +1,6 @@
 pub(crate) mod export;
 pub(crate) mod json;
+pub(crate) mod lbin;
 pub(crate) mod loader;
 pub mod ndjson;
 pub(crate) mod ndjson_blocks;

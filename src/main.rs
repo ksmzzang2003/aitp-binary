@@ -204,6 +204,35 @@ fn run(path: Option<OsString>) -> Result<usize, Box<dyn std::error::Error>> {
     }
 }
 
+/// Convert an NDJSON export to `.lbin` (`--convert IN OUT`).
+fn run_convert(
+    path: Option<OsString>,
+    out: OsString,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    {
+        let path = path.filter(|path| path != "-").ok_or_else(|| {
+            Box::<dyn std::error::Error>::from("usage: aitp --convert IN.ndjson OUT.lbin")
+        })?;
+        let file = File::open(&path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err("convert input must be a regular file".into());
+        }
+        aitp::scheduler::set_size_hint(metadata.len());
+        Ok(aitp::scheduler::convert_file(
+            file,
+            metadata.len(),
+            Path::new(&out),
+        )?)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, out);
+        Err("unsupported: .lbin conversion needs Unix".into())
+    }
+}
+
 /// Page size policy for the heap, from the input: a regular file's size, or
 /// `None` for a stream.
 #[cfg(any(target_os = "linux", test))]
@@ -377,12 +406,23 @@ fn main() -> ExitCode {
     // argument onto the heap, so the copies are dropped again before the
     // switch; no pointer then outlives the allocator that made it.
     let mut args = std::env::args_os().skip(1);
-    let path = args.next();
-    if args.next().is_some() {
-        eprintln!("usage: aitp [FILE|-]");
+    let first = args.next();
+    let (path, convert_out) = if first.as_deref() == Some(std::ffi::OsStr::new("--convert")) {
+        match (args.next(), args.next(), args.next()) {
+            (Some(input), Some(out), None) => (Some(input), Some(out)),
+            _ => {
+                eprintln!("usage: aitp --convert IN.ndjson OUT.lbin");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else if args.next().is_some() {
+        eprintln!("usage: aitp [FILE|-] | aitp --convert IN.ndjson OUT.lbin");
         return ExitCode::FAILURE;
-    }
+    } else {
+        (first, None)
+    };
     drop(args);
+    let converting = convert_out.is_some();
     #[cfg(any(target_os = "linux", all(not(feature = "profile"), target_env = "musl")))]
     let size = path
         .as_ref()
@@ -394,12 +434,12 @@ fn main() -> ExitCode {
     // frees the argument copies made by `args_os` on the system allocator
     // before any allocation goes through mimalloc.
     #[cfg(all(not(feature = "profile"), target_env = "musl", target_os = "linux"))]
-    let path = if heap::mimalloc_for(size) || (cfg!(feature = "attribution") && std::env::var_os("AITP_MI_STATS").is_some()) {
+    let (path, convert_out) = if heap::mimalloc_for(size) || (cfg!(feature = "attribution") && std::env::var_os("AITP_MI_STATS").is_some()) {
         // Options first: mimalloc reads them when its first heap is made.
         heap_policy::configure(size.is_none_or(|size| size >= 16 << 20));
-        switch_to_mimalloc(path)
+        switch_to_mimalloc(path, convert_out)
     } else {
-        path
+        (path, convert_out)
     };
     #[cfg(all(not(feature = "profile"), target_env = "musl", not(target_os = "linux")))]
     heap_policy::configure(size.is_none_or(|size| size >= 16 << 20));
@@ -437,7 +477,11 @@ fn main() -> ExitCode {
     let worker = std::thread::Builder::new()
         .stack_size(1024 * 1024 * 1024)
         .spawn(move || {
-            run(path).map_err(|err| {
+            let result = match convert_out {
+                Some(out) => run_convert(path, out),
+                None => run(path),
+            };
+            result.map_err(|err| {
                 let kind = err
                     .downcast_ref::<aitp::error::Error>()
                     .and_then(|err| err.kind)
@@ -466,7 +510,11 @@ fn main() -> ExitCode {
     match result {
         Ok(count) => {
             aitp::diag::finish(monitor, None);
-            println!("checked {count} declaration(s)");
+            if converting {
+                println!("converted {count} declaration(s)");
+            } else {
+                println!("checked {count} declaration(s)");
+            }
             ExitCode::SUCCESS
         }
         Err((message, kind)) => {
@@ -489,22 +537,37 @@ fn main() -> ExitCode {
 #[cfg(all(not(feature = "profile"), target_env = "musl", target_os = "linux"))]
 #[cold]
 #[inline(never)]
-fn switch_to_mimalloc(path: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+fn switch_to_mimalloc(
+    path: Option<std::ffi::OsString>,
+    convert_out: Option<std::ffi::OsString>,
+) -> (Option<std::ffi::OsString>, Option<std::ffi::OsString>) {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     // A path longer than PATH_MAX cannot name a file; keep the system
     // allocator rather than truncating it.
     let mut buf = [0u8; 4096];
+    let mut out_buf = [0u8; 4096];
     let len = path.as_deref().map_or(0, |path| path.as_bytes().len());
-    if len > buf.len() {
-        return path;
+    let out_len = convert_out
+        .as_deref()
+        .map_or(0, |path| path.as_bytes().len());
+    if len > buf.len() || out_len > out_buf.len() {
+        return (path, convert_out);
     }
     if let Some(path) = path.as_deref() {
         buf[..len].copy_from_slice(path.as_bytes());
     }
+    if let Some(out) = convert_out.as_deref() {
+        out_buf[..out_len].copy_from_slice(out.as_bytes());
+    }
     let some = path.is_some();
+    let out_some = convert_out.is_some();
     drop(path);
+    drop(convert_out);
     heap::use_mimalloc();
-    some.then(|| std::ffi::OsString::from_vec(buf[..len].to_vec()))
+    (
+        some.then(|| std::ffi::OsString::from_vec(buf[..len].to_vec())),
+        out_some.then(|| std::ffi::OsString::from_vec(out_buf[..out_len].to_vec())),
+    )
 }
 
 #[cfg(test)]

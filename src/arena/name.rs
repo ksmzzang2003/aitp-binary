@@ -121,6 +121,17 @@ pub(crate) fn prune_name_index(keep: &[Name]) {
     });
 }
 
+/// Every interned name, in ID order (`.lbin` snapshot).
+pub(crate) fn snapshot_names() -> Vec<&'static str> {
+    super::intern::snapshot_str(&NAMES)
+}
+
+/// Install `names` as this thread's name table, in ID order.
+pub(crate) fn install_names_exact(names: &[&str]) {
+    BASE_NAME_VALUES.set((std::ptr::null(), 0));
+    super::intern::install_str_exact(&NAMES, names);
+}
+
 pub(crate) fn adopt_names(base: std::sync::Arc<super::intern::StrInterner>) {
     BASE_NAME_VALUES.set((std::ptr::null(), 0));
     let flat = base.flat_base_values();

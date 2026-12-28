@@ -669,6 +669,53 @@ pub(crate) fn freeze_levels() -> FrozenLevels {
     (nodes, lists)
 }
 
+/// Every level node and level list, in ID order (`.lbin` snapshot).
+pub(crate) fn snapshot_levels() -> (Vec<LevelNode>, Vec<&'static [Univ]>) {
+    let nodes = LEVEL_NODES.with(|t| {
+        let table = t.borrow();
+        (0..table.len()).map(|id| table.get(id)).collect()
+    });
+    let lists = LEVEL_LISTS.with(|t| {
+        let table = t.borrow();
+        (0..table.len()).map(|id| table.get(id)).collect()
+    });
+    (nodes, lists)
+}
+
+/// Install level tables under their recorded IDs (`.lbin` reader).
+/// Returns false if the entries do not intern in exactly that order.
+pub(crate) fn install_levels_exact(nodes: &[LevelNode], lists: &[&[Univ]]) -> bool {
+    forget_made();
+    BASE_LEVEL_NODES.set((std::ptr::null(), 0));
+    BASE_LEVEL_LISTS.set((std::ptr::null(), 0));
+    let nodes_ok = LEVEL_NODES.with(|t| {
+        let mut table = LevelTable::new();
+        // IDs 0 and 1 are pre-populated (zero, succ zero).
+        let ok = nodes.len() >= 2
+            && nodes[0] == LevelNode::Zero
+            && nodes[1] == LevelNode::Succ(Univ::ZERO)
+            && nodes[2..]
+                .iter()
+                .enumerate()
+                .all(|(index, node)| table.intern(*node) == index as u32 + 2);
+        *t.borrow_mut() = table;
+        ok
+    });
+    let lists_ok = LEVEL_LISTS.with(|t| {
+        let mut table = LevelListTable::new();
+        // ID 0 is the empty list.
+        let ok = !lists.is_empty()
+            && lists[0].is_empty()
+            && lists[1..]
+                .iter()
+                .enumerate()
+                .all(|(index, list)| table.intern(list) == index as u32 + 1);
+        *t.borrow_mut() = table;
+        ok
+    });
+    nodes_ok && lists_ok
+}
+
 pub(crate) fn adopt_levels((nodes, lists): FrozenLevels) {
     forget_made();
     BASE_LEVEL_NODES.set((std::ptr::null(), 0));

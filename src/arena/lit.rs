@@ -252,6 +252,38 @@ pub(crate) fn freeze_lits() -> FrozenLits {
     )
 }
 
+/// Every big natural literal as little-endian bytes, in ID order.
+pub(crate) fn snapshot_big_nats() -> Vec<Vec<u8>> {
+    super::intern::snapshot(&BIG_NATS)
+        .iter()
+        .map(|n| n.to_bytes_le())
+        .collect()
+}
+
+/// Every string literal, in ID order.
+pub(crate) fn snapshot_str_lits() -> Vec<&'static str> {
+    super::intern::snapshot_str(&STR_LITS)
+}
+
+/// Every byte-array literal, in ID order.
+pub(crate) fn snapshot_byte_arrays() -> Vec<&'static [u8]> {
+    super::intern::snapshot(&BYTE_ARRAYS)
+}
+
+/// Install literal tables under their recorded IDs (`.lbin` reader).
+pub(crate) fn install_lits_exact(big_nats: &[Vec<u8>], str_lits: &[&str], byte_arrays: &[&[u8]]) {
+    let nats: Vec<BigUint> = big_nats
+        .iter()
+        .map(|bytes| BigUint::from_bytes_le(bytes))
+        .collect();
+    let nat_refs: Vec<&BigUint> = nats.iter().collect();
+    super::intern::install_exact(&BIG_NATS, &nat_refs, |v| Box::leak(Box::new(v.clone())));
+    super::intern::install_str_exact(&STR_LITS, str_lits);
+    super::intern::install_exact(&BYTE_ARRAYS, byte_arrays, |b| {
+        Box::leak(b.to_vec().into_boxed_slice())
+    });
+}
+
 pub(crate) fn adopt_lits((nats, strs, bytes): FrozenLits) {
     super::intern::adopt(&BIG_NATS, nats);
     adopt_str(&STR_LITS, strs);

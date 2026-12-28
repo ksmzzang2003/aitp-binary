@@ -76,6 +76,19 @@ impl Kernel {
         types: Vec<(SimpleInductive, usize)>,
         recs: Vec<SimpleRecursor>,
     ) -> Result<()> {
+        let recorded = self.lbin_begin(|recorder, line| {
+            recorder.begin_block(&types, &recs, line)
+        });
+        let result = self.check_inductive_block_recorded(types, recs);
+        self.lbin_finish(recorded, result.is_ok());
+        result
+    }
+
+    fn check_inductive_block_recorded(
+        &mut self,
+        types: Vec<(SimpleInductive, usize)>,
+        recs: Vec<SimpleRecursor>,
+    ) -> Result<()> {
         let temp_idx = self.arena.begin_temp_index();
         #[cfg(feature = "attribution")]
         let span = types.first().and_then(|(d, _)| crate::attribution::begin(
