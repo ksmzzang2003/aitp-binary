@@ -1,0 +1,238 @@
+# Benchmark a pull request against its base on a Compute Engine VM made for
+# this run only (c4-standard-8, PMU on, from the image scripts/gcp-bench.sh
+# bakes): a one-job GitHub runner on it builds both commits as the arena
+# does and runs scripts/ci-bench.py; the VM is deleted afterwards.
+#
+# Needs: the secret RUNNER_ADMIN_TOKEN (a fine-grained token for this
+# repository with "Administration: read and write", to register the runner),
+# and the workload identity provider below, allowed to act as the service
+# account (compute.instanceAdmin.v1) for this repository only.
+name: Benchmark
+
+on:
+  pull_request:
+    paths:
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - "scripts/arena-build.sh"
+      - "scripts/ci-bench.py"
+      - ".github/workflows/bench.yml"
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Commit or branch to compare against
+        default: main
+      reps:
+        description: Runs per microbenchmark and build (the median is kept)
+        default: "7"
+      large_reps:
+        description: Runs per large dataset and build (the median is kept)
+        default: "3"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  GCP_PROJECT: ${{ vars.GCP_PROJECT }}
+  GCP_ZONE: ${{ vars.GCP_ZONE || 'asia-northeast1-b' }}
+  WIF_PROVIDER: ${{ vars.WIF_PROVIDER }}
+  WIF_SERVICE_ACCOUNT: ${{ vars.WIF_SERVICE_ACCOUNT }}
+  VM: aitp-bench-${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  start:
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      vars.GCP_PROJECT != '' && vars.WIF_PROVIDER != '' && vars.WIF_SERVICE_ACCOUNT != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.WIF_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Register a one-job runner and start its VM
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_ADMIN_TOKEN }}
+        run: |
+          jit=$(gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runners/generate-jitconfig" \
+            -f name="$VM" -F runner_group_id=1 -f work_folder=_work \
+            -f 'labels[]=self-hosted' -f "labels[]=$VM" --jq .encoded_jit_config)
+          # Deleted after 3 hours at the latest, even if the stop job never runs
+          gcloud compute instances create "$VM" --project "$GCP_PROJECT" --zone "$GCP_ZONE" \
+            --machine-type c4-standard-8 --performance-monitoring-unit architectural \
+            --image-family aitp-bench --boot-disk-type hyperdisk-balanced --boot-disk-size 200GB \
+            --no-service-account --no-scopes \
+            --max-run-duration 3h --instance-termination-action DELETE \
+            --metadata "jitconfig=$jit"
+
+  bench:
+    needs: start
+    runs-on: [self-hosted, "aitp-bench-${{ github.run_id }}-${{ github.run_attempt }}"]
+    timeout-minutes: 170
+    env:
+      ARENA_DIR: /home/wogikaze/lean-kernel-arena
+      BASE: ${{ github.event.pull_request.base.sha || inputs.base }}
+      REPS: ${{ inputs.reps || '7' }}
+      LARGE_REPS: ${{ inputs.large_reps || '3' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve the base commit and build inputs
+        id: meta
+        run: |
+          . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+          base=$(git rev-parse --verify -q "$BASE^{commit}" || git rev-parse "origin/$BASE^{commit}")
+          nix develop "$ARENA_DIR" -c rustc -vV > /tmp/rustc-vV
+          rustc=$(sed -n 's/^release: //p' /tmp/rustc-vV)
+          llvm=$(sed -n 's/^LLVM version: //p' /tmp/rustc-vV)
+          image=$(curl -fsS -H 'Metadata-Flavor: Google' \
+            http://metadata.google.internal/computeMetadata/v1/instance/image | sed 's|.*/||') || image=unknown
+          # -Ctarget-cpu=native: reuse a cached base build only on the same
+          # image, compiler and host CPU, so base and head stay comparable.
+          cpukey=$( { grep -m1 'model name' /proc/cpuinfo; grep -m1 '^flags' /proc/cpuinfo; } \
+            | sha256sum | cut -c1-16)
+          if git cat-file -e "$base:scripts/arena-build.sh" 2>/dev/null; then cacheable=true; else cacheable=false; fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "rustc=$rustc" >> "$GITHUB_OUTPUT"
+          echo "llvm=$llvm" >> "$GITHUB_OUTPUT"
+          echo "cacheable=$cacheable" >> "$GITHUB_OUTPUT"
+          echo "key=base-v1-${base}-rustc-${rustc}-llvm-${llvm}-${image}-${cpukey}" >> "$GITHUB_OUTPUT"
+          echo "base $base, rustc $rustc (LLVM $llvm), image $image, cpu $cpukey, cacheable $cacheable"
+      - name: Restore the base build
+        id: base-cache
+        if: steps.meta.outputs.cacheable == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: base-bin
+          key: ${{ steps.meta.outputs.key }}
+      - name: Build head and base
+        env:
+          BASE: ${{ steps.meta.outputs.base }}
+          RUSTC_VERSION: ${{ steps.meta.outputs.rustc }}
+          LLVM_VERSION: ${{ steps.meta.outputs.llvm }}
+          CACHEABLE: ${{ steps.meta.outputs.cacheable }}
+          BASE_CACHED: ${{ steps.base-cache.outputs.cache-hit }}
+        run: |
+          . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+          git worktree add --detach ../base "$BASE"
+          # One side of the comparison, built the way the arena builds it.
+          build_side() {
+            local side=$1 dir=$2 bin how
+            if [ -f "$dir/scripts/arena-build.sh" ]; then
+              # As the arena builds AITP (profiling/aitp-arena-checkers): its
+              # nix rustc, PGO trained on Init during the build
+              (cd "$dir" && nix develop "$ARENA_DIR" -c bash scripts/arena-build.sh) || return 1
+              bin=$(cd "$dir" && pwd)/target/arena-build/aitp
+              how="${side^} build: scripts/arena-build.sh, rustc $RUSTC_VERSION (LLVM $LLVM_VERSION) from the arena's nix shell, PGO trained on Init during the build"
+            else
+              # Commits before scripts/arena-build.sh: a musl build with the
+              # committed profile, which needs rustup's 1.90.0
+              (cd "$dir" && nix develop "$ARENA_DIR" -c bash -c \
+                'PATH=$HOME/.cargo/bin:$PATH RUSTUP_TOOLCHAIN=1.90.0 cargo build --release --locked') || return 1
+              bin=$(cd "$dir" && pwd)/target/x86_64-unknown-linux-musl/release/aitp
+              how="${side^} build: musl cargo build --release with rustup 1.90.0 and the committed PGO profile (before scripts/arena-build.sh)"
+            fi
+            printf '%s\n' "$bin" > "/tmp/$side.bin"
+            printf '%s\n' "$how" > "/tmp/$side.how"
+          }
+          # A build is not measured and the VM has 8 vCPUs, so build the two
+          # sides at once; when the base build comes from the cache, only head.
+          build_side head . > /tmp/head-build.log 2>&1 & head_pid=$!
+          base_pid=
+          if [ "$BASE_CACHED" = true ]; then
+            printf '%s\n' "$PWD/base-bin/aitp" > /tmp/base.bin
+            printf '%s\n' "Base build: restored from cache (scripts/arena-build.sh, rustc $RUSTC_VERSION (LLVM $LLVM_VERSION), PGO trained on Init)" > /tmp/base.how
+          else
+            build_side base ../base > /tmp/base-build.log 2>&1 & base_pid=$!
+          fi
+          status=0
+          wait "$head_pid" || status=1
+          if [ -n "$base_pid" ]; then wait "$base_pid" || status=1; fi
+          cat /tmp/head-build.log
+          if [ -n "$base_pid" ]; then cat /tmp/base-build.log; fi
+          [ "$status" = 0 ] || { echo "a build failed" >&2; exit 1; }
+          if [ -n "$base_pid" ] && [ "$CACHEABLE" = true ]; then
+            mkdir -p base-bin && cp "$(cat /tmp/base.bin)" base-bin/aitp
+          fi
+          for side in head base; do
+            echo "${side^^}_BIN=$(cat "/tmp/$side.bin")" >> "$GITHUB_ENV"
+            echo "${side^^}_BUILD=$(cat "/tmp/$side.how")" >> "$GITHUB_ENV"
+          done
+          echo "head $(git rev-parse HEAD), base $BASE, load $(cat /proc/loadavg)"
+      - name: Save the base build
+        if: steps.meta.outputs.cacheable == 'true' && steps.base-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: base-bin
+          key: ${{ steps.meta.outputs.key }}
+      - name: Check the toolchain against the arena
+        run: |
+          # CI builds with the nix shell of the arena checkout in the VM image;
+          # the arena builds with the one its master locks now.
+          nixpkgs() { python3 -c 'import json, sys; print(json.load(sys.stdin)["nodes"]["nixpkgs"]["locked"]["rev"])'; }
+          image=$(nixpkgs < "$ARENA_DIR/flake.lock")
+          upstream=$(curl -fsSL https://raw.githubusercontent.com/leanprover/lean-kernel-arena/master/flake.lock | nixpkgs) \
+            || upstream=unknown
+          echo "nixpkgs: image ${image:0:7}, arena master ${upstream:0:7}"
+          if [ "$image" != "$upstream" ]; then
+            echo "TOOLCHAIN_WARNING=The arena's master now locks nixpkgs \`${upstream:0:7}\`, but this VM image builds with \`${image:0:7}\`, so CI may not use the arena's compiler. Rebuild the image: \`scripts/gcp-bench.sh setup\` and \`bake\`." >> "$GITHUB_ENV"
+          fi
+      - name: Compare
+        run: |
+          . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+          BENCH_MACHINE="Google Cloud c4-standard-8" nix develop "$ARENA_DIR" -c python3 scripts/ci-bench.py \
+            --base "$BASE_BIN" --head "$HEAD_BIN" --reps "$REPS" --large-reps "$LARGE_REPS" --out bench-out \
+            --base-rev "$(git -C ../base rev-parse HEAD)" --head-rev "$(git rev-parse HEAD)" \
+            --note "$HEAD_BUILD" --note "$BASE_BUILD" ${TOOLCHAIN_WARNING:+--warning "$TOOLCHAIN_WARNING"}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench
+          path: bench-out
+
+  report:
+    needs: bench
+    if: always() && github.event_name == 'pull_request' && needs.bench.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: bench
+      - uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: bench
+          path: summary.md
+
+  stop:
+    needs: [start, bench]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.WIF_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Delete the VM and its runner
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_ADMIN_TOKEN }}
+        run: |
+          gcloud compute instances delete "$VM" --project "$GCP_PROJECT" --zone "$GCP_ZONE" --quiet || true
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runners" --jq ".runners[] | select(.name == \"$VM\") | .id")
+          [ -z "$id" ] || gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/runners/$id"
