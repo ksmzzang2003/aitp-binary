@@ -881,89 +881,6 @@ unsafe fn parse_u32_hot(base: *const u8, pos: &mut usize) -> Option<u32> {
     Some(val)
 }
 
-/// The digit word of a hot-path number, split for deferred conversion:
-/// `(shifted, extra, mul)` with value `eight_digits(shifted) * mul + extra`.
-/// Pure records carry two numbers (`arg`/`fn`, `body`/`type`); deferring
-/// both conversions lets one SSSE3 sequence convert the pair
-/// ([`eight_digits_pair`]) instead of two, and skips conversion entirely
-/// when the surrounding literal validation fails.
-type HotParts = (u64, u32, u32);
-
-#[inline(always)]
-unsafe fn parse_u32_hot_parts(base: *const u8, pos: &mut usize) -> Option<HotParts> {
-    let p = *pos;
-    let w = unsafe { (base.add(p) as *const u64).read_unaligned() }.to_le();
-    let d = w.wrapping_sub(0x3030_3030_3030_3030);
-    let not_digit = (d | d.wrapping_add(0x7676_7676_7676_7676)) & 0x8080_8080_8080_8080;
-    let first = d as u8;
-    if not_digit != 0 {
-        let at = not_digit.trailing_zeros();
-        if first.wrapping_sub(1) > 8 {
-            if first != 0 || at != 15 {
-                return None;
-            }
-            *pos = p + 1;
-            return Some((0, 0, 1));
-        }
-        *pos = p + (at >> 3) as usize;
-        return Some((d << (71 - at), 0, 1));
-    }
-    if first == 0 {
-        return None;
-    }
-    let mut i = p + 8;
-    let (mut extra, mut mul) = (0u32, 1u32);
-    let d8 = unsafe { *base.add(i) }.wrapping_sub(b'0');
-    if d8 <= 9 {
-        extra = u32::from(d8);
-        mul = 10;
-        i += 1;
-        let d9 = unsafe { *base.add(i) }.wrapping_sub(b'0');
-        if d9 <= 9 {
-            extra = extra * 10 + u32::from(d9);
-            mul = 100;
-            i += 1;
-        }
-    }
-    *pos = i;
-    Some((d, extra, mul))
-}
-
-/// Both numbers' `eight_digits` in one SSSE3 sequence: the two digit words
-/// occupy the low and high 64-bit lanes, and every step (pair sums, quad
-/// sums, pack, final multiply-add) is lane-wise until the pack, whose
-/// duplicated low half puts the two results in the low two `i32` lanes.
-#[inline(always)]
-fn eight_digits_pair(x: u64, y: u64) -> (u32, u32) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
-    // SAFETY: the target has SSSE3.
-    unsafe {
-        use std::arch::x86_64::*;
-        let v = _mm_cvtsi64_si128(x as i64);
-        let v = _mm_insert_epi64(v, y as i64, 1);
-        let v = _mm_maddubs_epi16(v, _mm_set1_epi16(0x010A));
-        let v = _mm_madd_epi16(v, _mm_set1_epi32(0x0001_0064));
-        let v = _mm_packs_epi32(v, v);
-        let v = _mm_madd_epi16(v, _mm_set1_epi32(0x0001_2710));
-        (
-            _mm_cvtsi128_si32(v) as u32,
-            _mm_extract_epi32(v, 1) as u32,
-        )
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
-    {
-        (eight_digits(x), eight_digits(y))
-    }
-}
-
-#[inline(always)]
-fn combine_hot_pair(a: HotParts, b: HotParts) -> Option<(u32, u32)> {
-    let (va, vb) = eight_digits_pair(a.0, b.0);
-    let va = u64::from(va) * u64::from(a.2) + u64::from(a.1);
-    let vb = u64::from(vb) * u64::from(b.2) + u64::from(b.1);
-    Some((u32::try_from(va).ok()?, u32::try_from(vb).ok()?))
-}
-
 #[inline(always)]
 unsafe fn skip_u32_hot(base: *const u8, pos: &mut usize) -> bool {
     let p = *pos;
@@ -1186,12 +1103,12 @@ unsafe fn try_parse_pure_expr_hot<const WIDE: bool>(
         // 70.2%: `{"app":{"arg":<a>,"fn":<f>},"ie":<id>}\n`
         if unsafe { eq_u64_ptr(ptr, b"{\"app\":{") && eq_u64_ptr(ptr.add(6), b":{\"arg\":") } {
             let mut p = start + 14;
-            if let Some(a) = unsafe { parse_u32_hot_parts(base, &mut p) } {
+            if let Some(a) = unsafe { parse_u32_hot(base, &mut p) } {
                 // `,"fn":` = 6 bytes: 0x3A22_6E66_222C (little-endian)
                 let w_fn = unsafe { (base.add(p) as *const u64).read_unaligned() }.to_le();
                 if (w_fn & 0x0000_FFFF_FFFF_FFFF) == 0x0000_3A22_6E66_222C {
                     p += 6;
-                    if let Some(f) = unsafe { parse_u32_hot_parts(base, &mut p) } {
+                    if let Some(f) = unsafe { parse_u32_hot(base, &mut p) } {
                         // `},"ie":` = 7 bytes: 0x3A22_6569_222C_7D (little-endian)
                         let w_ie = unsafe { (base.add(p) as *const u64).read_unaligned() }.to_le();
                         if (w_ie & 0x00FF_FFFF_FFFF_FFFF) == 0x003A_2265_6922_2C7D {
@@ -1203,9 +1120,6 @@ unsafe fn try_parse_pure_expr_hot<const WIDE: bool>(
                                 let w_end =
                                     unsafe { (base.add(p) as *const u16).read_unaligned() }.to_le();
                                 if w_end == 0x0A7D {
-                                    let Some((a, f)) = combine_hot_pair(a, f) else {
-                                        return Ok(false);
-                                    };
                                     if (f >= id) | (a >= id) || cursor.index() >= cursor.end() {
                                         return Err(());
                                     }
@@ -1246,7 +1160,7 @@ unsafe fn try_parse_pure_expr_hot<const WIDE: bool>(
                         && unsafe { eq_u64_ptr(base.add(p), b",\"body\":") }
                     {
                         p += 8;
-                        if let Some(body) = unsafe { parse_u32_hot_parts(base, &mut p) }
+                        if let Some(body) = unsafe { parse_u32_hot(base, &mut p) }
                             && unsafe { eq_u64_ptr(base.add(p), b",\"name\":") }
                         {
                             p += 8;
@@ -1254,14 +1168,11 @@ unsafe fn try_parse_pure_expr_hot<const WIDE: bool>(
                                 && unsafe { eq_u64_ptr(base.add(p), b",\"type\":") }
                             {
                                 p += 8;
-                                if let Some(ty) = unsafe { parse_u32_hot_parts(base, &mut p) } {
+                                if let Some(ty) = unsafe { parse_u32_hot(base, &mut p) } {
                                     let w_end =
                                         unsafe { (base.add(p) as *const u32).read_unaligned() }
                                             .to_le();
                                     if (w_end & 0x00FF_FFFF) == 0x000A_7D7D {
-                                        let Some((body, ty)) = combine_hot_pair(body, ty) else {
-                                            return Ok(false);
-                                        };
                                         if (ty >= id)
                                             | (body >= id)
                                             || cursor.index() >= cursor.end()
@@ -1298,7 +1209,7 @@ unsafe fn try_parse_pure_expr_hot<const WIDE: bool>(
                 && unsafe { eq_u64_ptr(base.add(p), b",\"body\":") }
             {
                 p += 8;
-                if let Some(body) = unsafe { parse_u32_hot_parts(base, &mut p) }
+                if let Some(body) = unsafe { parse_u32_hot(base, &mut p) }
                     && unsafe { eq_u64_ptr(base.add(p), b",\"name\":") }
                 {
                     p += 8;
@@ -1306,7 +1217,7 @@ unsafe fn try_parse_pure_expr_hot<const WIDE: bool>(
                         && unsafe { eq_u64_ptr(base.add(p), b",\"type\":") }
                     {
                         p += 8;
-                        if let Some(ty) = unsafe { parse_u32_hot_parts(base, &mut p) } {
+                        if let Some(ty) = unsafe { parse_u32_hot(base, &mut p) } {
                             let w_ie =
                                 unsafe { (base.add(p) as *const u64).read_unaligned() }.to_le();
                             if (w_ie & 0x00FF_FFFF_FFFF_FFFF) == 0x003A_2265_6922_2C7D {
@@ -1318,9 +1229,6 @@ unsafe fn try_parse_pure_expr_hot<const WIDE: bool>(
                                         unsafe { (base.add(p) as *const u16).read_unaligned() }
                                             .to_le();
                                     if w_end == 0x0A7D {
-                                        let Some((body, ty)) = combine_hot_pair(body, ty) else {
-                                            return Ok(false);
-                                        };
                                         if (ty >= id)
                                             | (body >= id)
                                             || cursor.index() >= cursor.end()
@@ -4308,41 +4216,6 @@ mod tests {
             let text = format!("{n:08}");
             let x = u64::from_le_bytes(text.as_bytes().try_into().unwrap());
             assert_eq!(eight_digits(x - 0x3030_3030_3030_3030), n);
-        }
-    }
-
-    #[test]
-    fn eight_digits_pair_matches_single() {
-        let word = |n: u32| {
-            let text = format!("{n:08}");
-            u64::from_le_bytes(text.as_bytes().try_into().unwrap()) - 0x3030_3030_3030_3030
-        };
-        for (a, b) in [
-            (0, 0),
-            (1, 99_999_999),
-            (12_345_678, 87_654_321),
-            (99_999_999, 1),
-            (50_000_000, 49_999_999),
-        ] {
-            assert_eq!(eight_digits_pair(word(a), word(b)), (a, b));
-        }
-        // Deferred parts: short, 8-, 9- and 10-digit numbers, plus overflow.
-        for (x, y) in [
-            ("0,", "7}"),
-            ("1234567,", "7654321}"),
-            ("12345678,", "9}"),
-            ("107037795,", "4294967295}"),
-            ("4294967296,", "1}"),
-        ] {
-            let bx = format!("{x}                ");
-            let by = format!("{y}                ");
-            let (mut px, mut py) = (0, 0);
-            let parts_x = unsafe { parse_u32_hot_parts(bx.as_ptr(), &mut px) }.unwrap();
-            let parts_y = unsafe { parse_u32_hot_parts(by.as_ptr(), &mut py) }.unwrap();
-            let parse = |s: &str| s.trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<u64>().unwrap();
-            let expected = (u32::try_from(parse(x)).ok(), u32::try_from(parse(y)).ok());
-            let got = combine_hot_pair(parts_x, parts_y);
-            assert_eq!(got, expected.0.zip(expected.1), "{x} {y}");
         }
     }
 
