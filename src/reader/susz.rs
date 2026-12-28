@@ -162,6 +162,18 @@ thread_local! {
 /// chosen from the actual maxima at pack time and the crate layout is
 /// kept when they do not fit in 64 bits. The packed word is stored as
 /// two `u32`s so the entry stays 4-byte aligned at 28 B.
+///
+/// When the frontier names are in `FNames::Derived` mode every block's
+/// `decl` was rewritten to the theorem's registration order, which the
+/// resident `FastConst` table already carries under the block's `name`;
+/// the entry then drops `decl` as well ([`PackedBlockDerived`], 24 B,
+/// mathlib: 12.7 MB -> 10.8 MB) and lookup reconstructs it from the
+/// order column. That reconstruction is exact by construction: the
+/// stored value was `const_order(name)` itself, orders never change
+/// after registration, and `try_derive_fnames` already rejected any
+/// block whose theorem was never registered. In `Legacy` / serial
+/// modes `decl` is a Susz declaration index with no resident copy, so
+/// it stays stored.
 #[derive(Clone, Copy)]
 struct PackedBlock {
     name: Name,
@@ -174,41 +186,61 @@ struct PackedBlock {
 
 const _: () = assert!(std::mem::size_of::<PackedBlock>() == 28);
 
+/// [`PackedBlock`] without `decl`, for `FNames::Derived` contexts.
+#[derive(Clone, Copy)]
+struct PackedBlockDerived {
+    name: Name,
+    offset: u32,
+    length: u32,
+    exprs: u32,
+    frontier: [u32; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<PackedBlockDerived>() == 24);
+
+fn pack_frontier(block: BlockRef, widths: [u8; 3]) -> Option<[u32; 2]> {
+    let mut packed = 0u64;
+    let mut shift = 0u32;
+    for k in 0..3 {
+        let value = u64::from(block.frontier[k]);
+        if value >= (1u64 << widths[k]) {
+            return None;
+        }
+        packed |= value << shift;
+        shift += u32::from(widths[k]);
+    }
+    Some([packed as u32, (packed >> 32) as u32])
+}
+
+fn unpack_frontier(frontier: [u32; 2], widths: [u8; 3]) -> [u32; 3] {
+    let packed = u64::from(frontier[0]) | (u64::from(frontier[1]) << 32);
+    let mut out = [0u32; 3];
+    let mut shift = 0u32;
+    for k in 0..3 {
+        let mask = if widths[k] >= 32 {
+            u64::from(u32::MAX)
+        } else {
+            (1u64 << widths[k]) - 1
+        };
+        out[k] = ((packed >> shift) & mask) as u32;
+        shift += u32::from(widths[k]);
+    }
+    out
+}
+
 impl PackedBlock {
     fn pack(name: Name, block: BlockRef, widths: [u8; 3]) -> Option<Self> {
-        let mut packed = 0u64;
-        let mut shift = 0u32;
-        for k in 0..3 {
-            let value = u64::from(block.frontier[k]);
-            if value >= (1u64 << widths[k]) {
-                return None;
-            }
-            packed |= value << shift;
-            shift += u32::from(widths[k]);
-        }
         Some(Self {
             name,
             decl: block.decl,
             offset: u32::try_from(block.offset).ok()?,
             length: u32::try_from(block.length).ok()?,
             exprs: u32::try_from(block.exprs).ok()?,
-            frontier: [packed as u32, (packed >> 32) as u32],
+            frontier: pack_frontier(block, widths)?,
         })
     }
 
     fn unpack(self, widths: [u8; 3]) -> BlockRef {
-        let packed = u64::from(self.frontier[0]) | (u64::from(self.frontier[1]) << 32);
-        let mut frontier = [0u32; 3];
-        let mut shift = 0u32;
-        for k in 0..3 {
-            let mask = if widths[k] >= 32 {
-                u64::from(u32::MAX)
-            } else {
-                (1u64 << widths[k]) - 1
-            };
-            frontier[k] = ((packed >> shift) & mask) as u32;
-            shift += u32::from(widths[k]);
-        }
         BlockRef {
             decl: self.decl,
             // The susz name id is not the interned `Name`; nothing reads
@@ -218,17 +250,46 @@ impl PackedBlock {
             offset: u64::from(self.offset),
             length: u64::from(self.length),
             exprs: u64::from(self.exprs),
-            frontier,
+            frontier: unpack_frontier(self.frontier, widths),
+        }
+    }
+}
+
+impl PackedBlockDerived {
+    fn pack(name: Name, block: BlockRef, widths: [u8; 3]) -> Option<Self> {
+        Some(Self {
+            name,
+            offset: u32::try_from(block.offset).ok()?,
+            length: u32::try_from(block.length).ok()?,
+            exprs: u32::try_from(block.exprs).ok()?,
+            frontier: pack_frontier(block, widths)?,
+        })
+    }
+
+    fn unpack(self, widths: [u8; 3], decl: u32) -> BlockRef {
+        BlockRef {
+            decl,
+            name: 0,
+            offset: u64::from(self.offset),
+            length: u64::from(self.length),
+            exprs: u64::from(self.exprs),
+            frontier: unpack_frontier(self.frontier, widths),
         }
     }
 }
 
 /// Proof blocks sorted by name, packed when every field fits in 32 bits
 /// and the frontier triple in 64, and in the crate's own layout
-/// otherwise (inputs past 4 GiB).
+/// otherwise (inputs past 4 GiB). `PackedDerived` additionally drops
+/// `decl` when it is the theorem's registration order (see
+/// [`PackedBlock`]).
 enum Blocks {
     Packed {
         blocks: Vec<PackedBlock>,
+        widths: [u8; 3],
+    },
+    PackedDerived {
+        blocks: Vec<PackedBlockDerived>,
         widths: [u8; 3],
     },
     Full(Vec<(Name, BlockRef)>),
@@ -271,15 +332,21 @@ impl SuszProofContext {
             ..
         } = &mut self.source
         {
-            for id in &mut own.fexprs {
+            let mut values = own.fexprs.decode_all();
+            for id in &mut values {
                 let mapped = remap.map_raw(*id as usize);
                 debug_assert!(mapped != 0);
                 *id = mapped - 1;
             }
+            own.fexprs = FExprs::encode(values);
             *main_exprs = new_main_exprs;
         }
     }
-    fn sorted_blocks(map: HashMap<Name, BlockRef>) -> Blocks {
+    /// `decl_derived` must only be set when every block's `decl` is
+    /// already the theorem's registration order (`FNames::Derived`
+    /// conversion done); lookup then reconstructs it from the order
+    /// column and the packed entry omits it.
+    fn sorted_blocks(map: HashMap<Name, BlockRef>, decl_derived: bool) -> Blocks {
         let mut v: Vec<(Name, BlockRef)> = map.into_iter().collect();
         v.sort_unstable_by_key(|&(name, _)| name.raw());
         let mut widths = [0u8; 3];
@@ -292,14 +359,36 @@ impl SuszProofContext {
             && v.iter()
                 .all(|&(name, block)| PackedBlock::pack(name, block, widths).is_some())
         {
-            let mut packed: Vec<PackedBlock> = v
-                .into_iter()
-                .map(|(name, block)| PackedBlock::pack(name, block, widths).unwrap())
-                .collect();
-            packed.shrink_to_fit();
-            Blocks::Packed {
-                blocks: packed,
-                widths,
+            if decl_derived {
+                let mut packed: Vec<PackedBlockDerived> = v
+                    .into_iter()
+                    .map(|(name, block)| {
+                        PackedBlockDerived::pack(name, block, widths).unwrap()
+                    })
+                    .collect();
+                packed.shrink_to_fit();
+                if crate::diag::level() >= crate::diag::BASIC {
+                    eprintln!(
+                        "[aitp] susz blocks decl derived: {} entries, {} -> {} bytes",
+                        packed.len(),
+                        packed.len() * 28,
+                        packed.len() * 24,
+                    );
+                }
+                Blocks::PackedDerived {
+                    blocks: packed,
+                    widths,
+                }
+            } else {
+                let mut packed: Vec<PackedBlock> = v
+                    .into_iter()
+                    .map(|(name, block)| PackedBlock::pack(name, block, widths).unwrap())
+                    .collect();
+                packed.shrink_to_fit();
+                Blocks::Packed {
+                    blocks: packed,
+                    widths,
+                }
             }
         } else {
             v.shrink_to_fit();
@@ -308,13 +397,19 @@ impl SuszProofContext {
     }
 
     #[inline]
-    pub(crate) fn block_for(&self, name: &Name) -> Option<BlockRef> {
+    /// `orders` is only read for `PackedDerived` blocks, whose `decl`
+    /// is the theorem's registration order.
+    pub(crate) fn block_for(&self, name: &Name, orders: ConstOrders) -> Option<BlockRef> {
         let target = name.raw();
         match &self.blocks {
             Blocks::Packed { blocks, widths } => blocks
                 .binary_search_by_key(&target, |block| block.name.raw())
                 .ok()
                 .map(|idx| blocks[idx].unpack(*widths)),
+            Blocks::PackedDerived { blocks, widths } => blocks
+                .binary_search_by_key(&target, |block| block.name.raw())
+                .ok()
+                .map(|idx| blocks[idx].unpack(*widths, orders.get(*name))),
             Blocks::Full(blocks) => blocks
                 .binary_search_by_key(&target, |&(n, _)| n.raw())
                 .ok()
@@ -2941,12 +3036,161 @@ impl FNames {
     }
 }
 
+/// Frontier `MAIN` expression ids for lazy proof decoding, resident
+/// for the whole run. Shadow measurement on mathlib.susz: 5,653,803
+/// entries (22.6 MB as `u32`s), strictly increasing before
+/// `compact_arena` remapping (distinct, minimum delta 1, 42.8% of
+/// deltas equal to 1) and still 89.7% non-decreasing after it, when the persistent /
+/// proof-only split turns about a fifth of the steps into region
+/// jumps of 24-25 bits. A fixed-width bitpack would need the full
+/// 26 bits of the maximum (18.4 MB) and frame-of-reference blocks
+/// break on the jumps (16.4 MB at block 16), but zigzag-varint deltas
+/// cost only 9.2 MB of stream because the jumps are rare per entry.
+///
+/// `Delta` therefore stores, per block of [`FEXPR_BLOCK`] entries, the
+/// first value and its stream offset in an index (8 B/block) plus
+/// zigzag-varint deltas for the rest of the block; a lookup decodes
+/// at most `FEXPR_BLOCK - 1` varints from the block base. The encoded
+/// form is kept only when it is strictly smaller than the plain table
+/// (incompressible inputs stay `Plain`), so the encoding is exact by
+/// construction and never a regression. `compact_arena` remapping
+/// decodes, remaps and re-encodes, since the delta distribution
+/// changes across the split.
+enum FExprs {
+    Plain(Vec<u32>),
+    Delta {
+        /// `(first value, stream offset)` per block.
+        index: Vec<(u32, u32)>,
+        stream: Vec<u8>,
+        len: u32,
+    },
+}
+
+const FEXPR_BLOCK: usize = 16;
+
+impl FExprs {
+    fn encode(values: Vec<u32>) -> Self {
+        let plain_bytes = values.len() * 4;
+        let mut index: Vec<(u32, u32)> =
+            Vec::with_capacity(values.len().div_ceil(FEXPR_BLOCK));
+        let mut stream: Vec<u8> = Vec::new();
+        for chunk in values.chunks(FEXPR_BLOCK) {
+            index.push((chunk[0], stream.len() as u32));
+            let mut prev = i64::from(chunk[0]);
+            for &value in &chunk[1..] {
+                let delta = i64::from(value) - prev;
+                prev = i64::from(value);
+                let mut zz = ((delta << 1) ^ (delta >> 63)) as u64;
+                loop {
+                    let byte = (zz & 0x7f) as u8;
+                    zz >>= 7;
+                    if zz == 0 {
+                        stream.push(byte);
+                        break;
+                    }
+                    stream.push(byte | 0x80);
+                }
+            }
+        }
+        let encoded_bytes = index.len() * 8 + stream.len();
+        if crate::diag::level() >= crate::diag::BASIC {
+            eprintln!(
+                "[aitp] susz fexprs: {} entries, {} -> {} bytes",
+                values.len(),
+                plain_bytes,
+                encoded_bytes.min(plain_bytes),
+            );
+        }
+        if encoded_bytes >= plain_bytes || stream.len() > u32::MAX as usize {
+            return FExprs::Plain(values);
+        }
+        index.shrink_to_fit();
+        stream.shrink_to_fit();
+        FExprs::Delta {
+            index,
+            stream,
+            len: values.len() as u32,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            FExprs::Plain(v) => v.len(),
+            FExprs::Delta { len, .. } => *len as usize,
+        }
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> Option<u32> {
+        match self {
+            FExprs::Plain(v) => v.get(i).copied(),
+            FExprs::Delta { index, stream, len } => {
+                if i >= *len as usize {
+                    return None;
+                }
+                let &(base, offset) = index.get(i / FEXPR_BLOCK)?;
+                let mut pos = offset as usize;
+                let mut value = i64::from(base);
+                for _ in 0..i % FEXPR_BLOCK {
+                    let mut zz: u64 = 0;
+                    let mut shift = 0u32;
+                    loop {
+                        let byte = *stream.get(pos)?;
+                        pos += 1;
+                        zz |= u64::from(byte & 0x7f) << shift;
+                        if byte & 0x80 == 0 {
+                            break;
+                        }
+                        shift += 7;
+                        if shift >= 64 {
+                            return None;
+                        }
+                    }
+                    value += ((zz >> 1) as i64) ^ -((zz & 1) as i64);
+                }
+                u32::try_from(value).ok()
+            }
+        }
+    }
+
+    fn decode_all(&self) -> Vec<u32> {
+        match self {
+            FExprs::Plain(v) => v.clone(),
+            FExprs::Delta { index, stream, len } => {
+                let mut out = Vec::with_capacity(*len as usize);
+                for &(base, offset) in index {
+                    let mut pos = offset as usize;
+                    let mut value = i64::from(base);
+                    out.push(base);
+                    while out.len() < *len as usize && out.len() % FEXPR_BLOCK != 0 {
+                        let mut zz: u64 = 0;
+                        let mut shift = 0u32;
+                        loop {
+                            let byte = stream[pos];
+                            pos += 1;
+                            zz |= u64::from(byte & 0x7f) << shift;
+                            if byte & 0x80 == 0 {
+                                break;
+                            }
+                            shift += 7;
+                        }
+                        value += ((zz >> 1) as i64) ^ -((zz & 1) as i64);
+                        out.push(value as u32);
+                    }
+                }
+                debug_assert_eq!(out.len(), *len as usize);
+                out
+            }
+        }
+    }
+}
+
 /// Pre-resolved frontier tables for lazy proof decoding (replaces both
 /// `decl_of: Vec<u32>` and `SuszProofContext::names: Vec<Name>`).
 struct LazyOwnTables {
     fnames: FNames,
     flevels: Vec<u32>,
-    fexprs: Vec<u32>,
+    fexprs: FExprs,
 }
 
 /// Whether replacing every frontier name's declaration index by its
@@ -3111,7 +3355,14 @@ fn decode_block_lazy_slice<'a, E>(
         }
     };
     let flevels = &own.flevels[..(block.frontier[1] as usize).min(own.flevels.len())];
-    let fexprs = &own.fexprs[..(block.frontier[2] as usize).min(own.fexprs.len())];
+    let fexprs_len = (block.frontier[2] as usize).min(own.fexprs.len());
+    let fexprs = |fi: usize| {
+        if fi < fexprs_len {
+            own.fexprs.get(fi)
+        } else {
+            None
+        }
+    };
     let mut p = 0usize;
     let mut us_buf: Vec<u32> = Vec::new();
     let mut k: u64 = 0;
@@ -3131,8 +3382,8 @@ fn decode_block_lazy_slice<'a, E>(
                 LazyOwnExpr::Const(name, &us_buf)
             }
             10 => {
-                let f1 = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
-                let f2 = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
+                let f1 = own_eref(pv(b, &mut p).ok_or(())?, k, &fexprs).ok_or(())?;
+                let f2 = own_eref(pv(b, &mut p).ok_or(())?, k, &fexprs).ok_or(())?;
                 LazyOwnExpr::App(f1, f2)
             }
             11 | 12 => {
@@ -3144,8 +3395,8 @@ fn decode_block_lazy_slice<'a, E>(
                 if ni >= fnames_len {
                     return Err(());
                 }
-                let t = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
-                let bb = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
+                let t = own_eref(pv(b, &mut p).ok_or(())?, k, &fexprs).ok_or(())?;
+                let bb = own_eref(pv(b, &mut p).ok_or(())?, k, &fexprs).ok_or(())?;
                 if tag == 11 {
                     LazyOwnExpr::Lam(bi, t, bb)
                 } else {
@@ -3157,9 +3408,9 @@ fn decode_block_lazy_slice<'a, E>(
                 if ni >= fnames_len {
                     return Err(());
                 }
-                let t = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
-                let v = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
-                let bb = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
+                let t = own_eref(pv(b, &mut p).ok_or(())?, k, &fexprs).ok_or(())?;
+                let v = own_eref(pv(b, &mut p).ok_or(())?, k, &fexprs).ok_or(())?;
+                let bb = own_eref(pv(b, &mut p).ok_or(())?, k, &fexprs).ok_or(())?;
                 LazyOwnExpr::Let(t, v, bb)
             }
             14 => {
@@ -3190,7 +3441,7 @@ fn decode_block_lazy_slice<'a, E>(
                 let ni = usize::try_from(pv(b, &mut p).ok_or(())?).map_err(|_| ())?;
                 let name = placed_name(ni).ok_or(())?;
                 let idx = pv(b, &mut p).ok_or(())?;
-                let s = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
+                let s = own_eref(pv(b, &mut p).ok_or(())?, k, &fexprs).ok_or(())?;
                 LazyOwnExpr::Proj(name, idx, s)
             }
             _ => return Err(()),
@@ -3224,7 +3475,7 @@ fn own_at(t: &[u32], x: u64) -> Option<u32> {
 }
 
 #[inline(always)]
-fn own_eref(r: u64, k: u64, fexprs: &[u32]) -> Option<Ref> {
+fn own_eref(r: u64, k: u64, fexprs: impl Fn(usize) -> Option<u32>) -> Option<Ref> {
     let d = r.wrapping_sub(1);
     if d < k {
         return Some(Ref::Block((k - r) as u32));
@@ -3232,8 +3483,8 @@ fn own_eref(r: u64, k: u64, fexprs: &[u32]) -> Option<Ref> {
     if r == 0 {
         return None;
     }
-    let fi = r.checked_sub(k.checked_add(1)?)?;
-    own_at(fexprs, fi).map(Ref::Main)
+    let fi = usize::try_from(r.checked_sub(k.checked_add(1)?)?).ok()?;
+    fexprs(fi).map(Ref::Main)
 }
 
 #[inline(always)]
@@ -3266,7 +3517,8 @@ fn decode_block_own_slice<'a, E>(
     let fr = &own.frontier;
     let fnames = &fr[0][..(block.frontier[0] as usize).min(fr[0].len())];
     let flevels = &fr[1][..(block.frontier[1] as usize).min(fr[1].len())];
-    let fexprs = &fr[2][..(block.frontier[2] as usize).min(fr[2].len())];
+    let fexprs_slice = &fr[2][..(block.frontier[2] as usize).min(fr[2].len())];
+    let fexprs = |fi: usize| fexprs_slice.get(fi).copied();
     let mut p = 0usize;
     let mut us_buf: Vec<u32> = Vec::new();
     let mut k: u64 = 0;
@@ -3286,8 +3538,8 @@ fn decode_block_own_slice<'a, E>(
                 OwnExpr::Const(n, &us_buf)
             }
             10 => {
-                let f1 = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
-                let f2 = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
+                let f1 = own_eref(pv(b, &mut p).ok_or(())?, k, &fexprs).ok_or(())?;
+                let f2 = own_eref(pv(b, &mut p).ok_or(())?, k, &fexprs).ok_or(())?;
                 OwnExpr::App(f1, f2)
             }
             11 | 12 => {
@@ -3296,8 +3548,8 @@ fn decode_block_own_slice<'a, E>(
                     return Err(());
                 }
                 let n = own_at(fnames, pv(b, &mut p).ok_or(())?).ok_or(())?;
-                let t = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
-                let bb = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
+                let t = own_eref(pv(b, &mut p).ok_or(())?, k, &fexprs).ok_or(())?;
+                let bb = own_eref(pv(b, &mut p).ok_or(())?, k, &fexprs).ok_or(())?;
                 if tag == 11 {
                     OwnExpr::Lam(bi, n, t, bb)
                 } else {
@@ -3306,9 +3558,9 @@ fn decode_block_own_slice<'a, E>(
             }
             13 => {
                 let n = own_at(fnames, pv(b, &mut p).ok_or(())?).ok_or(())?;
-                let t = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
-                let v = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
-                let bb = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
+                let t = own_eref(pv(b, &mut p).ok_or(())?, k, &fexprs).ok_or(())?;
+                let v = own_eref(pv(b, &mut p).ok_or(())?, k, &fexprs).ok_or(())?;
+                let bb = own_eref(pv(b, &mut p).ok_or(())?, k, &fexprs).ok_or(())?;
                 OwnExpr::Let(n, t, v, bb)
             }
             14 => {
@@ -3339,7 +3591,7 @@ fn decode_block_own_slice<'a, E>(
                 let n = own_at(fnames, pv(b, &mut p).ok_or(())?).ok_or(())?;
                 own_placed(&own.decl_of, n, block.decl).ok_or(())?;
                 let idx = pv(b, &mut p).ok_or(())?;
-                let s = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
+                let s = own_eref(pv(b, &mut p).ok_or(())?, k, &fexprs).ok_or(())?;
                 OwnExpr::Proj(n, idx, s)
             }
             _ => return Err(()),
@@ -4741,7 +4993,7 @@ fn check_susz_fast_inner(
     drop(overflow_name_bytes);
     let post_load_ctx = if lazy_proofs {
         let own = own_tables.map(|o| {
-            let [fn_ids, mut flevels, mut fexprs] = o.frontier;
+            let [fn_ids, mut flevels, fexprs] = o.frontier;
             let mut fnames: Vec<(Name, u32)> = Vec::with_capacity(fn_ids.len());
             for n in fn_ids {
                 let idx = n as usize;
@@ -4752,11 +5004,10 @@ fn check_susz_fast_inner(
             }
             drop(o.decl_of);
             flevels.shrink_to_fit();
-            fexprs.shrink_to_fit();
             LazyOwnTables {
                 fnames: FNames::Legacy(fnames),
                 flevels,
-                fexprs,
+                fexprs: FExprs::encode(fexprs),
             }
         });
         let mut resolved_levels = resolved_levels;
@@ -5033,7 +5284,7 @@ fn check_susz_fast_inner(
                             },
                             names: ctx_names,
                             levels: fb_levels,
-                            blocks: SuszProofContext::sorted_blocks(err_blocks_map),
+                            blocks: SuszProofContext::sorted_blocks(err_blocks_map, false),
                             total_proof_exprs: total_proof_usize,
                         });
                         kernel.set_susz_context(ctx);
@@ -5054,7 +5305,7 @@ fn check_susz_fast_inner(
                             },
                             names: resolved_names,
                             levels: fb_levels,
-                            blocks: SuszProofContext::sorted_blocks(err_blocks_map),
+                            blocks: SuszProofContext::sorted_blocks(err_blocks_map, false),
                             total_proof_exprs: total_proof_usize,
                         });
                         kernel.set_susz_context(ctx);
@@ -5108,9 +5359,11 @@ fn check_susz_fast_inner(
                 // `decl` (table and task copies) becomes the theorem's
                 // registration order. The mid-registration error path
                 // above never converts: it keeps `Legacy` indices.
+                let mut decl_derived = false;
                 if let Some(own) = &mut own
                     && own.try_derive_fnames(kernel, &err_blocks_map, &tasks)
                 {
+                    decl_derived = true;
                     for (&name, block) in err_blocks_map.iter_mut() {
                         block.decl = kernel.const_order(name);
                     }
@@ -5140,7 +5393,7 @@ fn check_susz_fast_inner(
                     },
                     names: ctx_names,
                     levels: fb_levels,
-                    blocks: SuszProofContext::sorted_blocks(err_blocks_map),
+                    blocks: SuszProofContext::sorted_blocks(err_blocks_map, decl_derived),
                     total_proof_exprs: total_proof_usize,
                 });
                 kernel.set_susz_context(ctx);
@@ -5161,7 +5414,7 @@ fn check_susz_fast_inner(
                     },
                     names: resolved_names,
                     levels: fb_levels,
-                    blocks: SuszProofContext::sorted_blocks(err_blocks_map),
+                    blocks: SuszProofContext::sorted_blocks(err_blocks_map, false),
                     total_proof_exprs: total_proof_usize,
                 });
                 kernel.set_susz_context(ctx);
@@ -5650,7 +5903,7 @@ pub(crate) fn check_susz(
                         },
                         names,
                         levels,
-                        blocks: SuszProofContext::sorted_blocks(blocks),
+                        blocks: SuszProofContext::sorted_blocks(blocks, false),
                         total_proof_exprs: 0,
                     });
                     kernel.set_susz_context(ctx);
@@ -5693,7 +5946,7 @@ pub(crate) fn check_susz(
                             source: SuszBlockSource::Serial { bytes, state, exprs },
                             names,
                             levels,
-                            blocks: SuszProofContext::sorted_blocks(blocks),
+                            blocks: SuszProofContext::sorted_blocks(blocks, false),
                             total_proof_exprs: 0,
                         });
                         kernel.set_susz_context(ctx);
@@ -5757,6 +6010,24 @@ mod tests {
             assert_eq!(back.exprs, block.exprs);
             assert_eq!(back.frontier, frontier);
         }
+        // The derived entry drops decl and reconstructs it from the
+        // order column value supplied at lookup.
+        let block = BlockRef {
+            decl: 702_039,
+            name: 9,
+            offset: 637_266_199,
+            length: 393_413,
+            exprs: 91_333,
+            frontier: [1_401_162, 14_657, 5_653_803],
+        };
+        let packed = PackedBlockDerived::pack(Name::from_raw(719_173), block, widths)
+            .expect("fits widths");
+        let back = packed.unpack(widths, 702_039);
+        assert_eq!(back.decl, block.decl);
+        assert_eq!(back.offset, block.offset);
+        assert_eq!(back.length, block.length);
+        assert_eq!(back.exprs, block.exprs);
+        assert_eq!(back.frontier, block.frontier);
         // A frontier past its width, or a field past 32 bits, declines.
         let mut block = BlockRef {
             decl: 0,
@@ -5770,6 +6041,38 @@ mod tests {
         block.frontier = [0, 0, 0];
         block.offset = u64::from(u32::MAX) + 1;
         assert!(PackedBlock::pack(Name::from_raw(1), block, widths).is_none());
+    }
+
+    #[test]
+    fn fexprs_delta_roundtrip() {
+        // Strictly increasing with small deltas, then region jumps of
+        // both signs across block boundaries (mathlib shape).
+        let mut values: Vec<u32> = Vec::new();
+        let mut v = 0u32;
+        for i in 0..5000u32 {
+            v += 1 + (i * 37) % 11;
+            values.push(if i % 5 == 4 { v + 30_000_000 } else { v });
+        }
+        values.push(0);
+        values.push(u32::MAX - 1);
+        let encoded = FExprs::encode(values.clone());
+        assert!(matches!(encoded, FExprs::Delta { .. }));
+        assert_eq!(encoded.len(), values.len());
+        for (i, &want) in values.iter().enumerate() {
+            assert_eq!(encoded.get(i), Some(want), "index {i}");
+        }
+        assert_eq!(encoded.get(values.len()), None);
+        assert_eq!(encoded.decode_all(), values);
+        // Empty and single-entry tables stay exact.
+        assert_eq!(FExprs::encode(Vec::new()).len(), 0);
+        assert_eq!(FExprs::encode(vec![42]).get(0), Some(42));
+        // Incompressible values keep the plain table.
+        let wild: Vec<u32> = (0..256u32)
+            .map(|i| if i % 2 == 0 { 0 } else { u32::MAX - i })
+            .collect();
+        let encoded = FExprs::encode(wild.clone());
+        assert!(matches!(encoded, FExprs::Plain(_)));
+        assert_eq!(encoded.decode_all(), wild);
     }
 
     #[test]

@@ -1399,7 +1399,7 @@ impl Kernel {
             return Ok(Some(v));
         }
         if let Some(ctx) = self.susz_ctx.clone()
-            && let Some(block) = ctx.block_for(name)
+            && let Some(block) = ctx.block_for(name, self.const_orders())
         {
             let v = ctx.decode_block(block, self)?;
             self.local_theorem_values.insert(*name, v);
