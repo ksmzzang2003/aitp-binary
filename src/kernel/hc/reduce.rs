@@ -671,7 +671,7 @@ impl Kernel {
             let Some(fc) = self.fast_const(n) else {
                 break;
             };
-            if fc.value.is_some() || fc.flags() & (FLAG_UNSAFE | FLAG_PARTIAL) != 0 {
+            if fc.flags() & (FLAG_HAS_VALUE | FLAG_UNSAFE | FLAG_PARTIAL) != 0 {
                 break;
             }
             let params = fc.params;

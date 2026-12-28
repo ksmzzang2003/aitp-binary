@@ -24,7 +24,7 @@ use crate::{
         interner::{Arena, CompactRemap},
         name::{Name, Params},
     },
-    environment::{Constant, DenseExprMap, DenseHeightMap, Environment},
+    environment::{Constant, DenseHeightMap, Environment},
     error::{ErrKind, Error, Result},
     reader::schema::Declaration,
 };
@@ -116,7 +116,13 @@ pub(super) const PROOF_CLASS_PROOF_ALWAYS: u8 = 255;
 pub(super) struct FastConst {
     pub order: u32,
     pub ty: Option<ExprId>,
-    pub value: Option<ExprId>,
+    /// The unfoldable definition value when `FLAG_HAS_VALUE` is set, else
+    /// a theorem's proof term (or `None`). Folding the proof in here
+    /// removes the separate dense `theorem_values` table (4 B/name,
+    /// resident for the whole run); read it only through
+    /// [`Self::unfoldable_value`] / [`Self::theorem_value`] so a proof
+    /// never leaks into delta reduction.
+    value: Option<ExprId>,
     pub params: Params,
     meta: u64,
 }
@@ -190,6 +196,32 @@ impl FastConst {
     #[inline(always)]
     pub(super) fn flags(&self) -> u8 {
         self.meta as u8
+    }
+
+    /// The definition value delta reduction may unfold, if any.
+    #[inline(always)]
+    pub(super) fn unfoldable_value(&self) -> Option<ExprId> {
+        if self.flags() & FLAG_HAS_VALUE != 0 {
+            self.value
+        } else {
+            None
+        }
+    }
+
+    /// A theorem's proof term, if stored here (see the `value` field).
+    #[inline(always)]
+    pub(super) fn theorem_value(&self) -> Option<ExprId> {
+        if self.flags() & FLAG_HAS_VALUE == 0 {
+            self.value
+        } else {
+            None
+        }
+    }
+
+    /// The raw stored value slot, for arena-compaction remapping (both
+    /// unfoldable values and theorem proofs are remapped alike).
+    pub(super) fn value_slot(&mut self) -> &mut Option<ExprId> {
+        &mut self.value
     }
 
     #[inline(always)]
@@ -309,7 +341,6 @@ pub struct Seed {
     tables: crate::arena::SharedTables,
     env_len: usize,
     fast_consts: Arc<[FastConst]>,
-    theorem_values: Arc<DenseExprMap>,
     structures: Arc<HashMap<Name, projection::Structure>>,
     ctor_structures: Arc<HashMap<Name, (Name, usize, usize)>>,
     recursors: Arc<HashMap<Name, recursor::Recursor>>,
@@ -572,9 +603,6 @@ pub struct Kernel {
     /// A lower recursion limit, for threads with smaller stacks.
     recursion_limit: Option<usize>,
     core_whnf_cache: HashMap<ExprId, ExprId>,
-    /// Proofs of theorems. The kernel does not unfold them, but the evaluator
-    /// may, as computations by well-founded recursion reduce through proofs.
-    theorem_values: Arc<DenseExprMap>,
     /// Lazily decoded Susz proof blocks cached for the current session / decl.
     local_theorem_values: HashMap<Name, ExprId>,
     /// Shared Susz proof-block context for parallel lazy decoding on workers.
@@ -813,7 +841,6 @@ impl Kernel {
             }
         }
         Arc::make_mut(&mut self.env).ensure_len(max_name_id);
-        Arc::make_mut(&mut self.theorem_values).ensure_len(max_name_id);
     }
 
     #[inline(always)]
@@ -900,7 +927,6 @@ impl Kernel {
         }
         let order = self.next_order;
         self.next_order += 1;
-        Arc::make_mut(&mut self.theorem_values).insert(name, val);
         Arc::make_mut(&mut self.env).insert(
             name,
             Constant {
@@ -916,7 +942,7 @@ impl Kernel {
         self.local_fast[idx] = FastConst::new(
             0,
             Some(ty),
-            None,
+            Some(val),
             order,
             params,
             0,
@@ -1113,7 +1139,7 @@ impl Kernel {
                 self.arena.trim_nodes();
             }
             let idx = name.raw() as usize;
-            let Some(val) = self.local_fast.get(idx).and_then(|fc| fc.value) else {
+            let Some(val) = self.local_fast.get(idx).and_then(|fc| fc.unfoldable_value()) else {
                 continue;
             };
             if evict_start != 0 && (val.raw() as usize) > evict_start {
@@ -1329,7 +1355,14 @@ impl Kernel {
     /// Resolve a theorem's proof term, lazily decoding its Susz proof block
     /// into the worker's overlay arena if needed.
     pub(super) fn resolve_theorem_value(&mut self, name: &Name) -> Result<Option<ExprId>> {
-        if let Some(&v) = self.theorem_values.get(name) {
+        // Like the dense table this replaces, the proof lookup ignores
+        // `order_limit`: visibility is enforced where constants are
+        // inferred, not where a proof is unfolded.
+        let table = self.fast_consts.as_deref().unwrap_or(&self.local_fast);
+        if let Some(v) = table
+            .get(name.raw() as usize)
+            .and_then(|fc| fc.theorem_value())
+        {
             return Ok(Some(v));
         }
         if let Some(&v) = self.local_theorem_values.get(name) {
@@ -1387,9 +1420,6 @@ impl Kernel {
         theorem: bool,
     ) -> u32 {
         let _environment = crate::diag::enter(crate::diag::Phase::Environment, ty.raw(), 0);
-        if theorem && let Some(value) = value {
-            Arc::make_mut(&mut self.theorem_values).insert(name, value);
-        }
         let order = self.next_order;
         self.next_order += 1;
         let const_val = value.filter(|_| unfold);
@@ -1412,7 +1442,7 @@ impl Kernel {
             self.local_fast[idx] = FastConst::new(
                 0,
                 Some(ty),
-                None,
+                value,
                 order,
                 params,
                 0,
@@ -1504,7 +1534,7 @@ impl Kernel {
             Some(Constant {
                 params: fc.params,
                 ty,
-                value: fc.value,
+                value: fc.unfoldable_value(),
                 order: fc.order,
             })
         } else {
@@ -1524,7 +1554,7 @@ impl Kernel {
                 .then_some(Constant {
                     params: fc.params,
                     ty,
-                    value: fc.value,
+                    value: fc.unfoldable_value(),
                     order: fc.order,
                 })
         } else {
@@ -1662,10 +1692,13 @@ impl Kernel {
             self.local_fast.resize(idx + 1, FastConst::EMPTY);
         }
         let bv_op = self.local_fast[idx].bv_op();
+        // A theorem's proof lives in the same slot (see `FastConst::value`);
+        // `env` does not carry it, so a re-sync must not drop it.
+        let value = constant.value.or_else(|| self.local_fast[idx].theorem_value());
         self.local_fast[idx] = FastConst::new(
             self.heights.get(&name).unwrap_or(0),
             Some(constant.ty),
-            constant.value,
+            value,
             constant.order,
             constant.params,
             flags,
@@ -2279,7 +2312,6 @@ impl Kernel {
     pub fn reserve_decls(&mut self, decls: usize) {
         Arc::make_mut(&mut self.env).reserve(decls);
         self.tasks.reserve(decls);
-        Arc::make_mut(&mut self.theorem_values).reserve(decls / 2);
         Arc::make_mut(&mut self.heights).reserve(decls / 4);
     }
 
@@ -2328,7 +2360,7 @@ impl Kernel {
                 if let Some(ty) = fc.ty {
                     roots.push(ty);
                 }
-                if let Some(val) = fc.value {
+                if let Some(val) = fc.unfoldable_value() {
                     roots.push(val);
                 }
             }
@@ -2344,7 +2376,7 @@ impl Kernel {
                 if let Some(ty) = fc.ty {
                     roots.push(ty);
                 }
-                if let Some(val) = fc.value {
+                if let Some(val) = fc.unfoldable_value() {
                     roots.push(val);
                 }
             }
@@ -2365,7 +2397,7 @@ impl Kernel {
                 if let Some(ty) = fc.ty {
                     roots.push(ty);
                 }
-                if let Some(val) = fc.value {
+                if let Some(val) = fc.unfoldable_value() {
                     roots.push(val);
                 }
             }
@@ -2498,7 +2530,7 @@ impl Kernel {
                 if let Some(ty) = fc.ty.as_mut() {
                     *ty = map(*ty);
                 }
-                if let Some(val) = fc.value.as_mut() {
+                if let Some(val) = fc.value_slot().as_mut() {
                     *val = map(*val);
                 }
             }
@@ -2537,7 +2569,6 @@ impl Kernel {
                     }
                 }
             }
-            Arc::make_mut(&mut self.theorem_values).remap_all(map);
             if let Some(ctx) = self.susz_ctx.as_mut() {
                 Arc::get_mut(ctx)
                     .expect("unique susz_ctx before seed")
@@ -2683,7 +2714,6 @@ impl Kernel {
             tables: crate::arena::SharedTables::freeze(),
             env_len,
             fast_consts,
-            theorem_values: self.theorem_values.clone(),
             structures: self.structures.clone(),
             ctor_structures: self.ctor_structures.clone(),
             recursors: self.recursors.clone(),
@@ -2749,7 +2779,6 @@ impl Kernel {
             arena: Arena::overlay(seed.arena.clone()),
             env_len: seed.env_len,
             fast_consts: Some(seed.fast_consts.clone()),
-            theorem_values: seed.theorem_values.clone(),
             structures: seed.structures.clone(),
             ctor_structures: seed.ctor_structures.clone(),
             recursors: seed.recursors.clone(),

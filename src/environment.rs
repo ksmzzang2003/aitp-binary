@@ -93,50 +93,6 @@ impl Index<&Name> for Environment {
     }
 }
 
-/// Dense `Name`-indexed map for optional `ExprId` values (e.g. theorem proofs).
-#[derive(Clone, Default)]
-pub(crate) struct DenseExprMap {
-    slots: Vec<Option<ExprId>>,
-}
-
-impl DenseExprMap {
-    pub(crate) fn reserve(&mut self, additional: usize) {
-        self.slots.reserve(additional);
-    }
-
-    pub(crate) fn ensure_len(&mut self, len: usize) {
-        if self.slots.len() < len {
-            if self.slots.is_empty() {
-                self.slots = vec![None; len];
-            } else {
-                self.slots.resize(len, None);
-            }
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn get(&self, name: &Name) -> Option<&ExprId> {
-        self.slots.get(name.raw() as usize)?.as_ref()
-    }
-
-    pub(crate) fn remap_all(&mut self, f: impl Fn(ExprId) -> ExprId) {
-        for slot in &mut self.slots {
-            if let Some(id) = slot.as_mut() {
-                *id = f(*id);
-            }
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn insert(&mut self, name: Name, value: ExprId) {
-        let idx = name.raw() as usize;
-        if idx >= self.slots.len() {
-            self.slots.resize(idx + 1, None);
-        }
-        self.slots[idx] = Some(value);
-    }
-}
-
 /// Dense `Name`-indexed table of definition unfold heights (default 0).
 #[derive(Clone, Default)]
 pub(crate) struct DenseHeightMap {

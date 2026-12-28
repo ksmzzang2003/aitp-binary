@@ -4729,7 +4729,7 @@ impl Kernel {
         if fc.flags() & (FLAG_UNSAFE | FLAG_PARTIAL) != 0 {
             return None;
         }
-        Some((fc.value?, fc.params, fc.height()))
+        Some((fc.unfoldable_value()?, fc.params, fc.height()))
     }
 
     /// Diagnostics: a short rendering of a value.
