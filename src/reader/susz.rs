@@ -140,7 +140,7 @@ pub(crate) struct SuszProofContext {
     names: Vec<Name>,
     levels: Vec<Univ>,
     /// Sorted by `Name` for compact memory (~35 MB smaller than `HashMap` on Mathlib).
-    blocks: Vec<(Name, BlockRef)>,
+    blocks: Blocks,
     /// Total expressions stored out-of-line in lazy `PROOFS` blocks (used for
     /// `heap_limit_for` and `compact_arena` sizing to match NDJSON).
     total_proof_exprs: usize,
@@ -149,6 +149,56 @@ pub(crate) struct SuszProofContext {
 thread_local! {
     static BLOCK_SCRATCH: RefCell<(Vec<ExprId>, Vec<Univ>, Vec<u8>)> =
         const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
+/// A proof block with every field in 32 bits: 32 B/entry against the
+/// 56 B of `(Name, BlockRef)`, whose `u64` offset/length/exprs and
+/// duplicated name id are mostly padding on real inputs (mathlib.susz:
+/// 451,917 blocks, 25.3 MB -> 14.5 MB resident for the whole run).
+#[derive(Clone, Copy)]
+struct PackedBlock {
+    name: Name,
+    decl: u32,
+    offset: u32,
+    length: u32,
+    exprs: u32,
+    frontier: [u32; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<PackedBlock>() == 32);
+
+impl PackedBlock {
+    fn pack(name: Name, block: BlockRef) -> Option<Self> {
+        Some(Self {
+            name,
+            decl: block.decl,
+            offset: u32::try_from(block.offset).ok()?,
+            length: u32::try_from(block.length).ok()?,
+            exprs: u32::try_from(block.exprs).ok()?,
+            frontier: block.frontier,
+        })
+    }
+
+    fn unpack(self) -> BlockRef {
+        BlockRef {
+            decl: self.decl,
+            // The susz name id is not the interned `Name`; nothing reads
+            // it back from a looked-up block (decoding uses decl, offset,
+            // length, exprs and frontier), so it is not stored.
+            name: 0,
+            offset: u64::from(self.offset),
+            length: u64::from(self.length),
+            exprs: u64::from(self.exprs),
+            frontier: self.frontier,
+        }
+    }
+}
+
+/// Proof blocks sorted by name, packed when every field fits in 32 bits
+/// and in the crate's own layout otherwise (inputs past 4 GiB).
+enum Blocks {
+    Packed(Vec<PackedBlock>),
+    Full(Vec<(Name, BlockRef)>),
 }
 
 impl SuszProofContext {
@@ -196,20 +246,35 @@ impl SuszProofContext {
             *main_exprs = new_main_exprs;
         }
     }
-    fn sorted_blocks(map: HashMap<Name, BlockRef>) -> Vec<(Name, BlockRef)> {
+    fn sorted_blocks(map: HashMap<Name, BlockRef>) -> Blocks {
         let mut v: Vec<(Name, BlockRef)> = map.into_iter().collect();
         v.sort_unstable_by_key(|&(name, _)| name.raw());
-        v.shrink_to_fit();
-        v
+        if v.iter().all(|&(name, block)| PackedBlock::pack(name, block).is_some()) {
+            let mut packed: Vec<PackedBlock> = v
+                .into_iter()
+                .map(|(name, block)| PackedBlock::pack(name, block).unwrap())
+                .collect();
+            packed.shrink_to_fit();
+            Blocks::Packed(packed)
+        } else {
+            v.shrink_to_fit();
+            Blocks::Full(v)
+        }
     }
 
     #[inline]
     pub(crate) fn block_for(&self, name: &Name) -> Option<BlockRef> {
         let target = name.raw();
-        self.blocks
-            .binary_search_by_key(&target, |&(n, _)| n.raw())
-            .ok()
-            .map(|idx| self.blocks[idx].1)
+        match &self.blocks {
+            Blocks::Packed(blocks) => blocks
+                .binary_search_by_key(&target, |block| block.name.raw())
+                .ok()
+                .map(|idx| blocks[idx].unpack()),
+            Blocks::Full(blocks) => blocks
+                .binary_search_by_key(&target, |&(n, _)| n.raw())
+                .ok()
+                .map(|idx| blocks[idx].1),
+        }
     }
 
     /// Decode a single Susz proof block directly into `kernel`'s overlay arena
@@ -5510,7 +5575,10 @@ impl SuszProofContext {
         serde_json::json!({
             "names":info(&self.names),
             "levels":info(&self.levels),
-            "blocks":info(&self.blocks),
+            "blocks":match &self.blocks {
+                Blocks::Packed(blocks) => info(blocks),
+                Blocks::Full(blocks) => info(blocks),
+            },
         })
     }
 }
