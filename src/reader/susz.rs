@@ -38,7 +38,7 @@ use crate::{
     error::{Error, Result},
     hash::{HashMap, HashSet},
     kernel::{
-        Kernel,
+        ConstOrders, Kernel, LazyBlock, Task, TaskKind,
         inductive::{InductiveFlags, SimpleInductive, SimpleRecursor},
     },
     reader::loader::{
@@ -406,7 +406,12 @@ impl SuszProofContext {
                         Err(e) => Err(e),
                         Ok(slice) => {
                             let mut vis_err: Option<Error> = None;
-                            let res = decode_block_lazy_slice(slice, &block, own, |k, expr| {
+                            let res = decode_block_lazy_slice(
+                                slice,
+                                &block,
+                                own,
+                                kernel.const_orders(),
+                                |k, expr| {
                                 debug_assert_eq!(k as usize, block_exprs.len());
                                 let resolve = |r: Ref| -> Result<ExprId> {
                                     match r {
@@ -2907,12 +2912,161 @@ struct OwnTables {
     decl_of: Vec<u32>,
 }
 
+/// Frontier names for lazy proof decoding, with the declaration index
+/// each name was declared at (`u32::MAX` if never declared) for the
+/// rule-P check in [`decode_block_lazy_slice`].
+///
+/// `Derived` drops the stored index (8 B -> 4 B/entry; mathlib.susz:
+/// 1,401,162 entries, 11.2 MB -> 5.6 MB resident) and reads the
+/// equivalent registration order from the resident `FastConst` table
+/// instead. That is only sound when order is order-isomorphic to
+/// declaration index for every frontier name and every proof block,
+/// which [`LazyOwnTables::try_derive_fnames`] verifies exhaustively
+/// after registration; on any mismatch the table stays `Legacy` and
+/// block `decl` fields keep holding Susz declaration indices. In
+/// `Derived` mode the caller rewrites every block's `decl` to the
+/// theorem's registration order, so the decoder's comparison is
+/// unchanged in shape.
+enum FNames {
+    Legacy(Vec<(Name, u32)>),
+    Derived(Vec<Name>),
+}
+
+impl FNames {
+    fn len(&self) -> usize {
+        match self {
+            FNames::Legacy(v) => v.len(),
+            FNames::Derived(v) => v.len(),
+        }
+    }
+}
+
 /// Pre-resolved frontier tables for lazy proof decoding (replaces both
 /// `decl_of: Vec<u32>` and `SuszProofContext::names: Vec<Name>`).
 struct LazyOwnTables {
-    fnames: Vec<(Name, u32)>,
+    fnames: FNames,
     flevels: Vec<u32>,
     fexprs: Vec<u32>,
+}
+
+/// Whether replacing every frontier name's declaration index by its
+/// registration order preserves the rule-P predicate
+/// `decl_of != MAX && decl_of < block.decl` for every name and every
+/// block threshold `(decl, order)`:
+///
+/// - a resolved name is undeclared (`decl_of == MAX`) iff it was never
+///   registered (`order == MAX`) — this rejects aliasing, where a
+///   frontier name resolves to a different declaration's `Name`;
+/// - the order intervals of successive declaration indices are
+///   strictly increasing, so `decl_of < D` and `order < O` agree
+///   whenever `O` sits between the intervals below and above `D`;
+/// - every block's theorem order does sit there: above every order
+///   declared before it, and at or below every order declared at or
+///   after it (the second half rejects a same-declaration name
+///   registered before the theorem, which rule P rejects but an
+///   order comparison would accept).
+///
+/// Unresolved names (`Name` 0, mostly binder names that never appear
+/// in `MAIN`) are excluded: the decoder rejects them as constants by
+/// the raw-0 check in both modes and only bounds-checks them as
+/// binders.
+fn order_equivalence_holds(
+    pairs: &[(Name, u32)],
+    order_of: impl Fn(Name) -> u32,
+    thresholds: &[(u32, u32)],
+) -> bool {
+    let mut declared: Vec<(u32, u32)> = Vec::new();
+    for &(name, decl_of) in pairs {
+        if name.raw() == 0 {
+            continue;
+        }
+        let order = order_of(name);
+        if (decl_of == u32::MAX) != (order == u32::MAX) {
+            return false;
+        }
+        if decl_of != u32::MAX {
+            declared.push((decl_of, order));
+        }
+    }
+    declared.sort_unstable();
+    // One (decl, lo, hi) interval per declaration index, in decl order.
+    let mut groups: Vec<(u32, u32, u32)> = Vec::new();
+    for (decl, order) in declared {
+        match groups.last_mut() {
+            Some((d, _, hi)) if *d == decl => *hi = (*hi).max(order),
+            _ => groups.push((decl, order, order)),
+        }
+        let (_, lo, _) = *groups.last().unwrap();
+        if lo > order {
+            groups.last_mut().unwrap().1 = order;
+        }
+    }
+    for w in groups.windows(2) {
+        if w[0].2 >= w[1].1 {
+            return false;
+        }
+    }
+    for &(decl, order) in thresholds {
+        if order == u32::MAX {
+            return false;
+        }
+        let split = groups.partition_point(|&(d, _, _)| d < decl);
+        if split > 0 && groups[split - 1].2 >= order {
+            return false;
+        }
+        if split < groups.len() && groups[split].1 < order {
+            return false;
+        }
+    }
+    true
+}
+
+impl LazyOwnTables {
+    /// Drop the stored declaration indices if the registration-order
+    /// equivalence holds for every frontier name, proof block and
+    /// lazy-theorem task. On success the caller must rewrite every
+    /// block's `decl` from Susz declaration index to registration
+    /// order (blocks in `blocks` by name, task blocks by task order)
+    /// before any decoding; on failure nothing changes.
+    fn try_derive_fnames(
+        &mut self,
+        kernel: &Kernel,
+        blocks: &HashMap<Name, BlockRef>,
+        tasks: &[Task],
+    ) -> bool {
+        let FNames::Legacy(pairs) = &self.fnames else {
+            return false;
+        };
+        let mut thresholds: Vec<(u32, u32)> = Vec::with_capacity(blocks.len());
+        for (&name, block) in blocks {
+            thresholds.push((block.decl, kernel.const_order(name)));
+        }
+        for task in tasks {
+            if let TaskKind::LazyTheorem(payload) = &task.kind
+                && let LazyBlock::Susz(block) = &payload.2
+            {
+                if kernel.const_order(task.name) != task.order {
+                    return false;
+                }
+                thresholds.push((block.decl, task.order));
+            }
+        }
+        let orders = kernel.const_orders();
+        if !order_equivalence_holds(pairs, |name| orders.get(name), &thresholds) {
+            return false;
+        }
+        let derived: Vec<Name> = pairs.iter().map(|&(name, _)| name).collect();
+        if crate::diag::level() >= crate::diag::BASIC {
+            eprintln!(
+                "[aitp] susz fnames derived: {} entries, decl_of dropped ({} -> {} bytes)",
+                derived.len(),
+                derived.len() * 8,
+                derived.len() * 4,
+            );
+        }
+        self.fnames = FNames::Derived(derived);
+        true
+    }
 }
 
 enum LazyOwnExpr<'a, 'b> {
@@ -2932,9 +3086,30 @@ fn decode_block_lazy_slice<'a, E>(
     b: &'a [u8],
     block: &BlockRef,
     own: &LazyOwnTables,
+    orders: ConstOrders,
     mut f: impl FnMut(u32, &LazyOwnExpr<'a, '_>) -> std::result::Result<(), E>,
 ) -> std::result::Result<(), ()> {
-    let fnames = &own.fnames[..(block.frontier[0] as usize).min(own.fnames.len())];
+    // Frontier name indices listed before this theorem. In `Derived`
+    // mode `block.decl` is the theorem's registration order and the
+    // rule-P test reads the name's order from `orders`; in `Legacy`
+    // mode both sides are Susz declaration indices. The two agree by
+    // the verification in `try_derive_fnames`.
+    let fnames_len = (block.frontier[0] as usize).min(own.fnames.len());
+    let placed_name = |ni: usize| -> Option<Name> {
+        if ni >= fnames_len {
+            return None;
+        }
+        match &own.fnames {
+            FNames::Legacy(pairs) => {
+                let &(name, decl_of) = pairs.get(ni)?;
+                (decl_of != u32::MAX && decl_of < block.decl && name.raw() != 0).then_some(name)
+            }
+            FNames::Derived(names) => {
+                let name = *names.get(ni)?;
+                (name.raw() != 0 && orders.get(name) < block.decl).then_some(name)
+            }
+        }
+    };
     let flevels = &own.flevels[..(block.frontier[1] as usize).min(own.flevels.len())];
     let fexprs = &own.fexprs[..(block.frontier[2] as usize).min(own.fexprs.len())];
     let mut p = 0usize;
@@ -2947,10 +3122,7 @@ fn decode_block_lazy_slice<'a, E>(
             8 => LazyOwnExpr::Sort(own_at(flevels, pv(b, &mut p).ok_or(())?).ok_or(())?),
             9 => {
                 let ni = usize::try_from(pv(b, &mut p).ok_or(())?).map_err(|_| ())?;
-                let &(name, decl_of) = fnames.get(ni).ok_or(())?;
-                if decl_of == u32::MAX || decl_of >= block.decl || name.raw() == 0 {
-                    return Err(());
-                }
+                let name = placed_name(ni).ok_or(())?;
                 let cnt = pv(b, &mut p).ok_or(())?;
                 us_buf.clear();
                 for _ in 0..cnt {
@@ -2969,7 +3141,7 @@ fn decode_block_lazy_slice<'a, E>(
                     return Err(());
                 }
                 let ni = usize::try_from(pv(b, &mut p).ok_or(())?).map_err(|_| ())?;
-                if ni >= fnames.len() {
+                if ni >= fnames_len {
                     return Err(());
                 }
                 let t = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
@@ -2982,7 +3154,7 @@ fn decode_block_lazy_slice<'a, E>(
             }
             13 => {
                 let ni = usize::try_from(pv(b, &mut p).ok_or(())?).map_err(|_| ())?;
-                if ni >= fnames.len() {
+                if ni >= fnames_len {
                     return Err(());
                 }
                 let t = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
@@ -3016,10 +3188,7 @@ fn decode_block_lazy_slice<'a, E>(
             }
             16 => {
                 let ni = usize::try_from(pv(b, &mut p).ok_or(())?).map_err(|_| ())?;
-                let &(name, decl_of) = fnames.get(ni).ok_or(())?;
-                if decl_of == u32::MAX || decl_of >= block.decl || name.raw() == 0 {
-                    return Err(());
-                }
+                let name = placed_name(ni).ok_or(())?;
                 let idx = pv(b, &mut p).ok_or(())?;
                 let s = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
                 LazyOwnExpr::Proj(name, idx, s)
@@ -4585,7 +4754,7 @@ fn check_susz_fast_inner(
             flevels.shrink_to_fit();
             fexprs.shrink_to_fit();
             LazyOwnTables {
-                fnames,
+                fnames: FNames::Legacy(fnames),
                 flevels,
                 fexprs,
             }
@@ -4924,14 +5093,35 @@ fn check_susz_fast_inner(
     }
 
     if !skip_checks {
+        let mut tasks = kernel.take_tasks();
         match post_load_ctx {
             PostLoadCtx::LazyFast {
                 backing,
-                own,
+                mut own,
                 state,
                 levels: fb_levels,
                 single_levels,
             } if !err_blocks_map.is_empty() => {
+                // Registration is complete, so the fnames declaration
+                // indices can be dropped if registration order is
+                // verified order-isomorphic to them; then every block
+                // `decl` (table and task copies) becomes the theorem's
+                // registration order. The mid-registration error path
+                // above never converts: it keeps `Legacy` indices.
+                if let Some(own) = &mut own
+                    && own.try_derive_fnames(kernel, &err_blocks_map, &tasks)
+                {
+                    for (&name, block) in err_blocks_map.iter_mut() {
+                        block.decl = kernel.const_order(name);
+                    }
+                    for task in &mut tasks {
+                        if let TaskKind::LazyTheorem(payload) = &mut task.kind
+                            && let LazyBlock::Susz(block) = &mut payload.2
+                        {
+                            block.decl = task.order;
+                        }
+                    }
+                }
                 let ctx_names = if own.is_some() {
                     drop(resolved_names);
                     Vec::new()
@@ -4984,7 +5174,6 @@ fn check_susz_fast_inner(
         drop(lp_pool);
         drop(block_root_for_decl);
         kernel.set_referenced_names(ref_bits.into_iter().map(|a| a.into_inner()).collect());
-        let tasks = kernel.take_tasks();
         if let Some(failure) = crate::scheduler::check_parallel(kernel, tasks, threads) {
             return Err(failure);
         }
@@ -5581,6 +5770,74 @@ mod tests {
         block.frontier = [0, 0, 0];
         block.offset = u64::from(u32::MAX) + 1;
         assert!(PackedBlock::pack(Name::from_raw(1), block, widths).is_none());
+    }
+
+    #[test]
+    fn order_equivalence_cases() {
+        // Names 1..=5 declared at decls 0,0,2,3,5 with orders
+        // 10,11,12,20,21 (decl 1 and 4 register nothing in fnames);
+        // name 6 unresolved binder, name 7 resolved but undeclared.
+        let pairs: Vec<(Name, u32)> = vec![
+            (Name::from_raw(1), 0),
+            (Name::from_raw(2), 0),
+            (Name::from_raw(3), 2),
+            (Name::from_raw(4), 3),
+            (Name::from_raw(5), 5),
+            (Name::from_raw(0), u32::MAX),
+            (Name::from_raw(7), u32::MAX),
+        ];
+        let order_of = |name: Name| match name.raw() {
+            1 => 10,
+            2 => 11,
+            3 => 12,
+            4 => 20,
+            5 => 21,
+            _ => u32::MAX,
+        };
+        // Theorem at decl 3 (name 4, order 20) and at decl 5 (order 21):
+        // intervals below/above both thresholds separate cleanly.
+        assert!(order_equivalence_holds(
+            &pairs,
+            order_of,
+            &[(3, 20), (5, 21), (6, 22)]
+        ));
+        // A theorem whose order is not above an earlier declaration.
+        assert!(!order_equivalence_holds(&pairs, order_of, &[(3, 12)]));
+        // A same-declaration name registered before the theorem:
+        // decl 0 interval starts at 10, theorem order 11 would accept
+        // name 1 by order but rule P rejects it.
+        assert!(!order_equivalence_holds(&pairs, order_of, &[(0, 11)]));
+        // Aliasing: an undeclared frontier name resolving to a
+        // registered Name.
+        let mut aliased = pairs.clone();
+        aliased[6] = (Name::from_raw(7), u32::MAX);
+        assert!(!order_equivalence_holds(
+            &aliased,
+            |name| if name.raw() == 7 { 10 } else { order_of(name) },
+            &[(3, 20)]
+        ));
+        // Declared but never registered.
+        assert!(!order_equivalence_holds(
+            &pairs,
+            |name| if name.raw() == 5 {
+                u32::MAX
+            } else {
+                order_of(name)
+            },
+            &[(3, 20)]
+        ));
+        // Non-monotone intervals: decl 2 order past decl 3.
+        assert!(!order_equivalence_holds(
+            &pairs,
+            |name| if name.raw() == 3 { 25 } else { order_of(name) },
+            &[(3, 20)]
+        ));
+        // Unregistered theorem.
+        assert!(!order_equivalence_holds(
+            &pairs,
+            order_of,
+            &[(3, u32::MAX)]
+        ));
     }
 
     #[test]

@@ -129,6 +129,36 @@ pub(super) struct FastConst {
 
 const _: () = assert!(std::mem::size_of::<FastConst>() == 24);
 
+/// A copyable read-only view of the `order` column of a kernel's dense
+/// constant table (`u32::MAX` for a name that was never registered).
+/// Lets the Susz proof decoder test rule P (declared before the
+/// theorem) against the resident `FastConst` table instead of storing
+/// a second per-name declaration index beside every frontier name.
+///
+/// The view is a raw pointer: the caller must keep the owning kernel
+/// alive and must not mutate its `fast_consts` / `local_fast` table
+/// while using it. Proof-block decoding satisfies this (it only pushes
+/// arena nodes), as does the load-time equivalence check that runs
+/// after registration completes.
+#[derive(Clone, Copy)]
+pub(crate) struct ConstOrders {
+    ptr: *const FastConst,
+    len: usize,
+}
+
+impl ConstOrders {
+    #[inline(always)]
+    pub(crate) fn get(self, name: Name) -> u32 {
+        let idx = name.raw() as usize;
+        if idx < self.len {
+            // SAFETY: see the type-level contract above.
+            unsafe { (*self.ptr.add(idx)).order }
+        } else {
+            u32::MAX
+        }
+    }
+}
+
 impl FastConst {
     const EMPTY: Self = Self {
         order: u32::MAX,
@@ -1522,6 +1552,26 @@ impl Kernel {
             self.env_len
         } else {
             self.env.len()
+        }
+    }
+
+    /// The registration order of `name`, or `u32::MAX` if it was never
+    /// registered. Registration runs in declaration order, so orders
+    /// are order-isomorphic to declaration indices (the Susz loader
+    /// verifies this before relying on it; see `try_derive_fnames`).
+    #[inline]
+    pub(crate) fn const_order(&self, name: Name) -> u32 {
+        self.const_orders().get(name)
+    }
+
+    /// A copyable view of the order column; see [`ConstOrders`] for
+    /// the contract the caller must uphold.
+    #[inline]
+    pub(crate) fn const_orders(&self) -> ConstOrders {
+        let table = self.fast_consts.as_deref().unwrap_or(&self.local_fast);
+        ConstOrders {
+            ptr: table.as_ptr(),
+            len: table.len(),
         }
     }
 
