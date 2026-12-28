@@ -513,7 +513,7 @@ impl Kernel {
         if self
             .local_fast
             .get(idx)
-            .is_some_and(|fc| fc.bv_op != 0)
+            .is_some_and(|fc| fc.bv_op() != 0)
         {
             return;
         }
@@ -542,7 +542,7 @@ impl Kernel {
             self.bv_ofnat_mask |= 1u8 << family;
         }
         if idx < self.local_fast.len() {
-            self.local_fast[idx].bv_op = code;
+            self.local_fast[idx].set_bv_op(code);
         }
     }
 }
@@ -607,7 +607,7 @@ mod tests {
         let name = Name::new("s6:BitVecs3:add");
         k.register(name, Params::EMPTY, add_ty, Some(body), true, false);
         let idx = name.raw() as usize;
-        assert_eq!(k.local_fast[idx].bv_op, 0);
+        assert_eq!(k.local_fast[idx].bv_op(), 0);
         assert!(k.bv_bloom.iter().flatten().all(|word| *word == 0));
     }
 

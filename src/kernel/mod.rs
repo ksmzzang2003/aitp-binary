@@ -94,50 +94,210 @@ pub(super) const PROOF_CLASS_PROOF_ALWAYS: u8 = 255;
 
 /// Dense per-`Name` metadata shared read-only across all worker threads,
 /// turning multiple `HashMap<Name, ...>` lookups into a single array load.
+///
+/// The small fields are packed into one `meta` word (24 B/entry instead of
+/// 28 B; the table is resident for the whole run and sized by name count):
+/// - `flags`: low 8 bits (`FLAG_*`), so the hottest read is a truncation
+/// - `height`: 17 bits, saturating (an unfold-order heuristic only)
+/// - `native_op`: 4 bits (0 = none, else `NatOp` discriminant + 1)
+/// - `bv_op`: 8 bits (verified `BitVec`/`UIntN` code, `bitvec::bv_code`)
+/// - `proj_arg` / `branch_arg` / `branch_arity`: 5 bits each; a hint past
+///   31 is dropped (0), which only loses the shortcut it feeds. `proj_arg`
+///   non-zero means `value` is a projection wrapper `λ p_0..p_{k-1} =>
+///   Proj(S, _, #0)` with `proj_arg = k` (1-based); `branch_arg` non-zero
+///   means a non-recursive >=2-branch eliminator wrapper scrutinizing
+///   argument `branch_arg - 1` (requires `argc >= branch_arity`)
+/// - `prop_arity`: 6 bits; past 63 it reads as unknown (0). Non-zero
+///   (`k + 1`) means `ty` is `∀ x1..xk, Prop` (or `Sort u`, `u >= 1`, when
+///   `FLAG_NEVER_PROP` is set)
+/// - `proof_class`: 6 bits (see `PROOF_CLASS_*`); thresholds past 61 read
+///   as unknown (0) and fall back to the unclassified path
 #[derive(Clone, Copy)]
 pub(super) struct FastConst {
-    pub height: u32,
     pub order: u32,
     pub ty: Option<ExprId>,
     pub value: Option<ExprId>,
     pub params: Params,
-    pub flags: u8,
-    pub native_op: Option<natural::NatOp>,
-    /// Verified `BitVec`/`UIntN` operation code (`bitvec::bv_code`), 0 = none.
-    pub bv_op: u8,
-    /// If non-zero: `value` is a structure projection wrapper
-    /// `λ p_0..p_{k-1} => Proj(S, _, #0)` with `proj_arg = k` (1-based).
-    pub proj_arg: u8,
-    /// If non-zero: `value` is a non-recursive >=2-branch eliminator wrapper
-    /// scrutinizing argument `branch_arg - 1` (requires `argc >= branch_arity`).
-    pub branch_arg: u8,
-    pub branch_arity: u8,
-    /// If non-zero (`k + 1`):
-    /// - when `FLAG_NEVER_PROP == 0`: `ty` is `∀ x1..xk, Prop` (`h_prop == true` at arity `k`)
-    /// - when `FLAG_NEVER_PROP != 0`: `ty` is `∀ x1..xk, Sort u` with `u >= 1`
-    pub prop_arity: u8,
-    /// Fast proof-irrelevance classification (see `PROOF_CLASS_*`).
-    pub proof_class: u8,
+    meta: u64,
 }
 
-const _: () = assert!(std::mem::size_of::<FastConst>() <= 32);
+const _: () = assert!(std::mem::size_of::<FastConst>() == 24);
 
 impl FastConst {
     const EMPTY: Self = Self {
-        height: 0,
         order: u32::MAX,
         ty: None,
         value: None,
         params: Params::EMPTY,
-        flags: 0,
-        native_op: None,
-        bv_op: 0,
-        proj_arg: 0,
-        branch_arg: 0,
-        branch_arity: 0,
-        prop_arity: 0,
-        proof_class: 0,
+        meta: 0,
     };
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        height: u32,
+        ty: Option<ExprId>,
+        value: Option<ExprId>,
+        order: u32,
+        params: Params,
+        flags: u8,
+        native_op: Option<natural::NatOp>,
+        bv_op: u8,
+        proj_arg: u8,
+        branch_arg: u8,
+        branch_arity: u8,
+        prop_arity: u8,
+        proof_class: u8,
+    ) -> Self {
+        let mut fc = Self {
+            order,
+            ty,
+            value,
+            params,
+            meta: 0,
+        };
+        fc.set_height(height);
+        fc.add_flags(flags);
+        fc.set_native_op(native_op);
+        fc.set_bv_op(bv_op);
+        fc.set_proj_arg(proj_arg);
+        fc.set_branch_arg(branch_arg);
+        fc.set_branch_arity(branch_arity);
+        fc.set_prop_arity(prop_arity);
+        fc.set_proof_class(proof_class);
+        fc
+    }
+
+    #[inline(always)]
+    fn field(&self, shift: u32, mask: u64) -> u64 {
+        (self.meta >> shift) & mask
+    }
+
+    #[inline(always)]
+    fn set_field(&mut self, shift: u32, mask: u64, v: u64) {
+        self.meta = (self.meta & !(mask << shift)) | ((v & mask) << shift);
+    }
+
+    #[inline(always)]
+    pub(super) fn height(&self) -> u32 {
+        self.field(8, 0x1_FFFF) as u32
+    }
+
+    #[inline(always)]
+    pub(super) fn set_height(&mut self, height: u32) {
+        self.set_field(8, 0x1_FFFF, u64::from(height.min(0x1_FFFF)));
+    }
+
+    #[inline(always)]
+    pub(super) fn flags(&self) -> u8 {
+        self.meta as u8
+    }
+
+    #[inline(always)]
+    pub(super) fn add_flags(&mut self, flags: u8) {
+        self.meta |= u64::from(flags);
+    }
+
+    #[inline(always)]
+    pub(super) fn native_op(&self) -> Option<natural::NatOp> {
+        use natural::NatOp::*;
+        Some(match self.field(25, 0xF) {
+            0 => return None,
+            1 => Add,
+            2 => Sub,
+            3 => Mul,
+            4 => Div,
+            5 => Mod,
+            6 => Gcd,
+            7 => Pow,
+            8 => Shl,
+            9 => Shr,
+            10 => And,
+            11 => Or,
+            12 => Xor,
+            13 => Beq,
+            _ => Ble,
+        })
+    }
+
+    #[inline(always)]
+    pub(super) fn set_native_op(&mut self, op: Option<natural::NatOp>) {
+        self.set_field(25, 0xF, op.map_or(0, |op| u64::from(op as u8) + 1));
+    }
+
+    #[inline(always)]
+    pub(super) fn bv_op(&self) -> u8 {
+        self.field(29, 0xFF) as u8
+    }
+
+    #[inline(always)]
+    pub(super) fn set_bv_op(&mut self, code: u8) {
+        self.set_field(29, 0xFF, u64::from(code));
+    }
+
+    #[inline(always)]
+    pub(super) fn proj_arg(&self) -> u8 {
+        self.field(37, 0x1F) as u8
+    }
+
+    #[inline(always)]
+    pub(super) fn set_proj_arg(&mut self, v: u8) {
+        self.set_field(37, 0x1F, if v <= 31 { u64::from(v) } else { 0 });
+    }
+
+    #[inline(always)]
+    pub(super) fn branch_arg(&self) -> u8 {
+        self.field(42, 0x1F) as u8
+    }
+
+    #[inline(always)]
+    pub(super) fn set_branch_arg(&mut self, v: u8) {
+        self.set_field(42, 0x1F, if v <= 31 { u64::from(v) } else { 0 });
+    }
+
+    #[inline(always)]
+    pub(super) fn branch_arity(&self) -> u8 {
+        self.field(47, 0x1F) as u8
+    }
+
+    #[inline(always)]
+    pub(super) fn set_branch_arity(&mut self, v: u8) {
+        // An arity past the field must disable the hint, not read as 0:
+        // callers gate on `argc >= branch_arity`.
+        if v > 31 {
+            self.set_branch_arg(0);
+        }
+        self.set_field(47, 0x1F, if v <= 31 { u64::from(v) } else { 0 });
+    }
+
+    #[inline(always)]
+    pub(super) fn prop_arity(&self) -> u8 {
+        self.field(52, 0x3F) as u8
+    }
+
+    #[inline(always)]
+    pub(super) fn set_prop_arity(&mut self, v: u8) {
+        self.set_field(52, 0x3F, if v <= 63 { u64::from(v) } else { 0 });
+    }
+
+    #[inline(always)]
+    pub(super) fn proof_class(&self) -> u8 {
+        match self.field(58, 0x3F) {
+            62 => PROOF_CLASS_NON_PROOF_ALWAYS,
+            63 => PROOF_CLASS_PROOF_ALWAYS,
+            v => v as u8,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn set_proof_class(&mut self, v: u8) {
+        let code = match v {
+            PROOF_CLASS_NON_PROOF_ALWAYS => 62,
+            PROOF_CLASS_PROOF_ALWAYS => 63,
+            0..=61 => u64::from(v),
+            _ => 0,
+        };
+        self.set_field(58, 0x3F, code);
+    }
 }
 
 /// What checker threads share: everything read before the deferred checks.
@@ -601,7 +761,7 @@ impl Kernel {
         if let Some(slot) = self.local_fast.get_mut(name.raw() as usize)
             && slot.ty.is_some()
         {
-            slot.height = h;
+            slot.set_height(h);
         } else {
             self.sync_fast_const(name);
         }
@@ -753,21 +913,21 @@ impl Kernel {
         if idx >= self.local_fast.len() {
             self.local_fast.resize(idx + 1, FastConst::EMPTY);
         }
-        self.local_fast[idx] = FastConst {
-            height: 0,
-            ty: Some(ty),
-            value: None,
+        self.local_fast[idx] = FastConst::new(
+            0,
+            Some(ty),
+            None,
             order,
             params,
-            flags: 0,
-            native_op: None,
-            bv_op: 0,
-            proj_arg: 0,
-            branch_arg: 0,
-            branch_arity: 0,
-            prop_arity: 0,
-            proof_class: 0,
-        };
+            0,
+            None,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        );
         self.tasks.push(Task {
             name,
             order,
@@ -894,29 +1054,29 @@ impl Kernel {
         if idx >= self.local_fast.len() {
             self.local_fast.resize(idx + 1, FastConst::EMPTY);
         }
-        self.local_fast[idx] = FastConst {
+        self.local_fast[idx] = FastConst::new(
             height,
-            ty: Some(ty),
-            value: const_val,
+            Some(ty),
+            const_val,
             order,
             params,
             flags,
             native_op,
-            bv_op: 0,
-            proj_arg: 0,
-            branch_arg: 0,
-            branch_arity: 0,
-            prop_arity: 0,
-            proof_class: 0,
-        };
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        );
         if check_native
             && native_op.is_none()
             && let Some(op) = self.native_signature_ok(&name)
             && self.hc_verify_nat_op(name, op)
         {
             self.verified_nat_ops |= 1u32 << (op as u8);
-            self.local_fast[idx].native_op = Some(op);
-            self.local_fast[idx].flags |= FLAG_NATIVE;
+            self.local_fast[idx].set_native_op(Some(op));
+            self.local_fast[idx].add_flags(FLAG_NATIVE);
         } else if check_native {
             self.maybe_verify_builtin(name);
         }
@@ -1007,16 +1167,16 @@ impl Kernel {
                                 + rec.num_indices;
                             (argc > major_at).then_some(major_at)
                         } else if let Some(hfc) = self.local_fast.get(head_name.raw() as usize)
-                            && hfc.branch_arg != 0
-                            && argc >= hfc.branch_arity as usize
+                            && hfc.branch_arg() != 0
+                            && argc >= hfc.branch_arity() as usize
                         {
-                            Some((hfc.branch_arg - 1) as usize)
+                            Some((hfc.branch_arg() - 1) as usize)
                         } else if hop > 0
                             && let Some(hfc) = self.local_fast.get(head_name.raw() as usize)
-                            && hfc.proj_arg != 0
-                            && argc >= hfc.proj_arg as usize
+                            && hfc.proj_arg() != 0
+                            && argc >= hfc.proj_arg() as usize
                         {
-                            Some((hfc.proj_arg - 1) as usize)
+                            Some((hfc.proj_arg() - 1) as usize)
                         } else {
                             None
                         };
@@ -1040,9 +1200,9 @@ impl Kernel {
             }
             if proj_arg != 0 || branch_arg != 0 {
                 let fc = &mut self.local_fast[idx];
-                fc.proj_arg = proj_arg;
-                fc.branch_arg = branch_arg;
-                fc.branch_arity = branch_arity;
+                fc.set_proj_arg(proj_arg);
+                fc.set_branch_arg(branch_arg);
+                fc.set_branch_arity(branch_arity);
             }
         }
     }
@@ -1249,21 +1409,21 @@ impl Kernel {
             if idx >= self.local_fast.len() {
                 self.local_fast.resize(idx + 1, FastConst::EMPTY);
             }
-            self.local_fast[idx] = FastConst {
-                height: 0,
-                ty: Some(ty),
-                value: None,
+            self.local_fast[idx] = FastConst::new(
+                0,
+                Some(ty),
+                None,
                 order,
                 params,
-                flags: 0,
-                native_op: None,
-            bv_op: 0,
-                proj_arg: 0,
-                branch_arg: 0,
-                branch_arity: 0,
-                prop_arity: 0,
-                proof_class: 0,
-            };
+                0,
+                None,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
         } else {
             self.sync_fast_const(name);
         }
@@ -1454,16 +1614,16 @@ impl Kernel {
                                     + rec.num_indices;
                                 (argc > major_at).then_some(major_at)
                             } else if let Some(hfc) = self.local_fast.get(head_name.raw() as usize)
-                                && hfc.branch_arg != 0
-                                && argc >= hfc.branch_arity as usize
+                                && hfc.branch_arg() != 0
+                                && argc >= hfc.branch_arity() as usize
                             {
-                                Some((hfc.branch_arg - 1) as usize)
+                                Some((hfc.branch_arg() - 1) as usize)
                             } else if hop > 0
                                 && let Some(hfc) = self.local_fast.get(head_name.raw() as usize)
-                                && hfc.proj_arg != 0
-                                && argc >= hfc.proj_arg as usize
+                                && hfc.proj_arg() != 0
+                                && argc >= hfc.proj_arg() as usize
                             {
-                                Some((hfc.proj_arg - 1) as usize)
+                                Some((hfc.proj_arg() - 1) as usize)
                             } else {
                                 None
                             };
@@ -1501,13 +1661,13 @@ impl Kernel {
         if idx >= self.local_fast.len() {
             self.local_fast.resize(idx + 1, FastConst::EMPTY);
         }
-        let bv_op = self.local_fast[idx].bv_op;
-        self.local_fast[idx] = FastConst {
-            height: self.heights.get(&name).unwrap_or(0),
-            ty: Some(constant.ty),
-            value: constant.value,
-            order: constant.order,
-            params: constant.params,
+        let bv_op = self.local_fast[idx].bv_op();
+        self.local_fast[idx] = FastConst::new(
+            self.heights.get(&name).unwrap_or(0),
+            Some(constant.ty),
+            constant.value,
+            constant.order,
+            constant.params,
             flags,
             native_op,
             bv_op,
@@ -1516,14 +1676,14 @@ impl Kernel {
             branch_arity,
             prop_arity,
             proof_class,
-        };
+        );
         if native_op.is_none()
             && let Some(op) = self.native_signature_ok(&name)
             && self.hc_verify_nat_op(name, op)
         {
             self.verified_nat_ops |= 1u32 << (op as u8);
-            self.local_fast[idx].native_op = Some(op);
-            self.local_fast[idx].flags |= FLAG_NATIVE;
+            self.local_fast[idx].set_native_op(Some(op));
+            self.local_fast[idx].add_flags(FLAG_NATIVE);
         } else {
             self.maybe_verify_builtin(name);
         }
@@ -1648,15 +1808,15 @@ impl Kernel {
             && let Some(hfc) = table.get(head_name.raw() as usize)
             && hfc.ty.is_some()
             && (hfc.order < order
-                || (hfc.order == order && (hfc.flags & FLAG_INDUCTIVE) != 0))
-            && (hfc.flags & (FLAG_UNSAFE | FLAG_PARTIAL)) == 0
-            && hfc.prop_arity != 0
-            && m + 1 == usize::from(hfc.prop_arity)
+                || (hfc.order == order && (hfc.flags() & FLAG_INDUCTIVE) != 0))
+            && (hfc.flags() & (FLAG_UNSAFE | FLAG_PARTIAL)) == 0
+            && hfc.prop_arity() != 0
+            && m + 1 == usize::from(hfc.prop_arity())
         {
-            if (hfc.flags & FLAG_NEVER_PROP) == 0 {
+            if (hfc.flags() & FLAG_NEVER_PROP) == 0 {
                 return Ok(PROOF_CLASS_PROOF_ALWAYS);
             }
-            if (hfc.flags & FLAG_INDUCTIVE) != 0 {
+            if (hfc.flags() & FLAG_INDUCTIVE) != 0 {
                 return Ok(PROOF_CLASS_NON_PROOF_ALWAYS);
             }
             if arity <= 252 {
@@ -1681,7 +1841,7 @@ impl Kernel {
         let arena = &self.arena;
         let skip = |fc: &FastConst| -> Option<ExprId> {
             let ty = fc.ty?;
-            if (fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL)) != 0
+            if (fc.flags() & (FLAG_UNSAFE | FLAG_PARTIAL)) != 0
                 || (evict_start != 0 && (ty.raw() as usize) > evict_start)
             {
                 return None;
@@ -1706,11 +1866,11 @@ impl Kernel {
                 if let Node::Sort(u) = arena.get(cur) {
                     let pa = if arity < 255 { (arity + 1) as u8 } else { 0 };
                     if u.is_zero() {
-                        entry.prop_arity = pa;
+                        entry.set_prop_arity(pa);
                     } else {
                         pending.push((base + off, u, pa));
                     }
-                    entry.proof_class = PROOF_CLASS_NON_PROOF_ALWAYS;
+                    entry.set_proof_class(PROOF_CLASS_NON_PROOF_ALWAYS);
                 }
             }
             pending
@@ -1731,8 +1891,8 @@ impl Kernel {
         for (idx, u, pa) in pending.into_iter().flatten() {
             if hc::univ_nonzero(u) {
                 let entry = &mut self.local_fast[idx];
-                entry.flags |= FLAG_NEVER_PROP;
-                entry.prop_arity = pa;
+                entry.add_flags(FLAG_NEVER_PROP);
+                entry.set_prop_arity(pa);
             }
         }
         // Pass 2: classify value & proof constants from their return type
@@ -1744,7 +1904,7 @@ impl Kernel {
                 if n % 64 == 0 {
                     arena.trim_nodes();
                 }
-                if fc.proof_class != 0 {
+                if fc.proof_class() != 0 {
                     continue;
                 }
                 let Some(ty) = skip(fc) else { continue };
@@ -1780,7 +1940,7 @@ impl Kernel {
                 Err(_) => 0,
             };
             if pc != 0 {
-                entry.proof_class = pc;
+                entry.set_proof_class(pc);
             }
         }
     }
@@ -1821,7 +1981,7 @@ impl Kernel {
     #[inline]
     pub(super) fn is_inductive(&self, name: Name) -> bool {
         if let Some(fc) = self.fast_const(name) {
-            (fc.flags & FLAG_INDUCTIVE) != 0 && (fc.flags & FLAG_HAS_VALUE) == 0
+            (fc.flags() & FLAG_INDUCTIVE) != 0 && (fc.flags() & FLAG_HAS_VALUE) == 0
         } else {
             false
         }
@@ -2161,7 +2321,7 @@ impl Kernel {
             if fc.ty.is_none() {
                 continue;
             }
-            let always = (fc.flags
+            let always = (fc.flags()
                 & (FLAG_INDUCTIVE | FLAG_RECURSOR | FLAG_QUOTIENT | FLAG_NATIVE))
                 != 0;
             if always || is_ref(idx) {

@@ -223,7 +223,7 @@ impl Kernel {
             if name.as_str().strip_prefix("s3:Nat").is_some_and(|field| NatOp::from_field(field).is_some())
                 || name.as_str() == BYTE_ARRAY_SIZE
                 || name.as_str() == BYTE_ARRAY_GET_AS_NAT
-                || self.fast_const(*name).is_some_and(|fc| fc.bv_op != 0))
+                || self.fast_const(*name).is_some_and(|fc| fc.bv_op() != 0))
     }
 
     // Reduce on an open left operand before evaluating a potentially expensive value.
@@ -702,7 +702,7 @@ impl Kernel {
         if self.bv_bloom[word >> 5][word & 31] & bit == 0 {
             return Ok(None);
         }
-        let Some(code) = self.fast_const(name).map(|fc| fc.bv_op).filter(|c| *c != 0) else {
+        let Some(code) = self.fast_const(name).map(|fc| fc.bv_op()).filter(|c| *c != 0) else {
             return Ok(None);
         };
         let family = code >> 5;

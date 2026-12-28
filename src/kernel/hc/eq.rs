@@ -168,7 +168,7 @@ impl Kernel {
         // stuck on another: compare as Lean does, by reducing first.
         if congr
             && let Const(n, _) = self.h_node(self.h_head(a))
-            && self.fast_const(n).is_some_and(|fc| fc.flags & FLAG_RECURSOR != 0)
+            && self.fast_const(n).is_some_and(|fc| fc.flags() & FLAG_RECURSOR != 0)
             && let Some(rec) = self.recursor(n)
         {
             let pos = rec.num_params + rec.num_motives + rec.num_minors + rec.num_indices;
@@ -182,13 +182,13 @@ impl Kernel {
             && len == len_b
             && let Const(n, u) = self.h_node(f)
             && let Some(fc) = self.fast_const(n)
-            && fc.proj_arg != 0
-            && len == u32::from(fc.proj_arg)
-            && fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL) == 0
+            && fc.proj_arg() != 0
+            && len == u32::from(fc.proj_arg())
+            && fc.flags() & (FLAG_UNSAFE | FLAG_PARTIAL) == 0
             && u.len() == fc.params.len()
         {
-            let idx = (fc.proj_arg - 1) as usize;
-            // SAFETY: `len == len_b == fc.proj_arg > idx`.
+            let idx = (fc.proj_arg() - 1) as usize;
+            // SAFETY: `len == len_b == fc.proj_arg() > idx`.
             let pa = unsafe { *self.hc.args.add(sa as usize + idx) };
             let pb = unsafe { *self.hc.args.add(sb as usize + idx) };
             if pa == pb {
@@ -298,9 +298,9 @@ impl Kernel {
             Sort(_) => Some(false),
             Const(n, _) => {
                 let fc = self.fast_const(n)?;
-                if fc.flags & FLAG_NEVER_PROP != 0 {
+                if fc.flags() & FLAG_NEVER_PROP != 0 {
                     Some(false)
-                } else if fc.prop_arity == 1 {
+                } else if fc.prop_arity() == 1 {
                     Some(true)
                 } else {
                     None
@@ -311,15 +311,15 @@ impl Kernel {
                     return None;
                 };
                 let fc = self.fast_const(n)?;
-                if fc.flags & FLAG_NEVER_PROP != 0 {
-                    if (fc.flags & FLAG_INDUCTIVE) != 0
-                        || (fc.prop_arity != 0 && len < u32::from(fc.prop_arity))
+                if fc.flags() & FLAG_NEVER_PROP != 0 {
+                    if (fc.flags() & FLAG_INDUCTIVE) != 0
+                        || (fc.prop_arity() != 0 && len < u32::from(fc.prop_arity()))
                     {
                         Some(false)
                     } else {
                         None
                     }
-                } else if fc.prop_arity != 0 && len + 1 == u32::from(fc.prop_arity) {
+                } else if fc.prop_arity() != 0 && len + 1 == u32::from(fc.prop_arity()) {
                     Some(true)
                 } else {
                     None
@@ -343,13 +343,13 @@ impl Kernel {
         match self.h_node(head) {
             Const(n, _) => {
                 if let Some(fc) = self.fast_const(n) {
-                    let pc = fc.proof_class;
+                    let pc = fc.proof_class();
                     if pc == PROOF_CLASS_PROOF_ALWAYS {
                         return Some(true);
                     }
                     if pc == PROOF_CLASS_NON_PROOF_ALWAYS
                         || (pc != 0 && len < u32::from(pc))
-                        || (fc.flags & FLAG_INDUCTIVE) != 0
+                        || (fc.flags() & FLAG_INDUCTIVE) != 0
                     {
                         return Some(false);
                     }
@@ -411,7 +411,7 @@ impl Kernel {
     }
 
     /// Classify `v` for numeric offset cancellation & native `Nat` reduction:
-    /// - `2`: native `Nat` op (`Nat.succ` or `fc.native_op.is_some()`)
+    /// - `2`: native `Nat` op (`Nat.succ` or `fc.native_op().is_some()`)
     /// - `1`: `HAdd.hAdd`/`Add.add` applied to `Nat`
     /// - `0`: neither
     #[inline]
@@ -437,7 +437,7 @@ impl Kernel {
             if len == 2 {
                 if k == names.byte_array_get_as_nat
                     || (((names.nat_op_bloom >> (k.raw() & 63)) & 1) != 0
-                        && self.fast_const(k).is_some_and(|fc| fc.native_op.is_some()))
+                        && self.fast_const(k).is_some_and(|fc| fc.native_op().is_some()))
                 {
                     return 2;
                 }
@@ -479,12 +479,12 @@ impl Kernel {
         // implicit type telescopes (e.g. nested `PSigma`).
         let start = if let Const(k, u) = self.h_node(f)
             && let Some(fc) = self.fast_const(k)
-            && fc.proj_arg != 0
-            && n >= fc.proj_arg as usize
-            && fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL) == 0
+            && fc.proj_arg() != 0
+            && n >= fc.proj_arg() as usize
+            && fc.flags() & (FLAG_UNSAFE | FLAG_PARTIAL) == 0
             && u.len() == fc.params.len()
         {
-            (fc.proj_arg - 1) as usize
+            (fc.proj_arg() - 1) as usize
         } else {
             0
         };
@@ -1019,7 +1019,7 @@ impl Kernel {
         };
         if !self
             .fast_const(n)
-            .is_some_and(|fc| fc.flags & FLAG_RECURSOR != 0)
+            .is_some_and(|fc| fc.flags() & FLAG_RECURSOR != 0)
         {
             return Ok(false);
         }
@@ -1218,7 +1218,7 @@ impl Kernel {
                     }
                     if ls.is_empty()
                         && len == 2
-                        && fc.is_some_and(|fc| fc.native_op == Some(NatOp::Add))
+                        && fc.is_some_and(|fc| fc.native_op() == Some(NatOp::Add))
                     {
                         let (x, y) = (self.h_slice(v)[0], self.h_slice(v)[1]);
                         // Only a summand that is cheaply a literal: evaluating
@@ -1233,7 +1233,7 @@ impl Kernel {
                         v = x;
                         continue;
                     }
-                    if unfold > 0 && fc.is_some_and(|fc| fc.proj_arg != 0) {
+                    if unfold > 0 && fc.is_some_and(|fc| fc.proj_arg() != 0) {
                         unfold -= 1;
                         let w = self.h_delta(v, "offset")?;
                         if w == v {

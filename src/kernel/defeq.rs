@@ -327,7 +327,7 @@ impl Kernel {
                         {
                             u32::MAX
                         }
-                        Node::Const(name, _) => self.fast_const(*name).map_or(0, |fc| fc.height),
+                        Node::Const(name, _) => self.fast_const(*name).map_or(0, |fc| fc.height()),
                         _ => 0,
                     };
                     let l = height(f);

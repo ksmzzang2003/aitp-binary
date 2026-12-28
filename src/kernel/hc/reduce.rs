@@ -97,7 +97,7 @@ impl Kernel {
         if let App(f, ..) = self.h_node(t)
             && let Const(n, _) = self.h_node(f)
             && self.fast_const(n).is_none_or(|fc| {
-                fc.flags & (FLAG_RECURSOR | FLAG_QUOTIENT) == 0
+                fc.flags() & (FLAG_RECURSOR | FLAG_QUOTIENT) == 0
             })
         {
             self.h_set_core(t, t);
@@ -214,7 +214,7 @@ impl Kernel {
             let Const(k, us) = self.h_node(head) else { break };
             let Some((value, params, _)) = self.h_unfoldable(k) else { break };
             if params.len() != us.len()
-                || self.fast_const(k).is_none_or(|fc| fc.native_op.is_some())
+                || self.fast_const(k).is_none_or(|fc| fc.native_op().is_some())
             {
                 break;
             }
@@ -324,10 +324,10 @@ impl Kernel {
                 let Some(fc) = self.fast_const(n) else {
                     return Ok(t);
                 };
-                if fc.flags & FLAG_RECURSOR != 0 {
+                if fc.flags() & FLAG_RECURSOR != 0 {
                     return self.h_iota(t, n, us);
                 }
-                if fc.flags & FLAG_QUOTIENT != 0 {
+                if fc.flags() & FLAG_QUOTIENT != 0 {
                     return self.h_quotient(t, n);
                 }
                 Ok(t)
@@ -393,7 +393,7 @@ impl Kernel {
             && name == names.quot_mk
             && self
                 .fast_const(name)
-                .is_some_and(|fc| fc.flags & FLAG_QUOTIENT != 0)
+                .is_some_and(|fc| fc.flags() & FLAG_QUOTIENT != 0)
             && let [_, _, a] = *self.h_slice(q)
         {
             let f = self.h_app(xs[function], a);
@@ -671,7 +671,7 @@ impl Kernel {
             let Some(fc) = self.fast_const(n) else {
                 break;
             };
-            if fc.value.is_some() || fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL) != 0 {
+            if fc.value.is_some() || fc.flags() & (FLAG_UNSAFE | FLAG_PARTIAL) != 0 {
                 break;
             }
             let params = fc.params;
@@ -716,7 +716,7 @@ impl Kernel {
     fn h_held(&self, t: V, n: Name) -> bool {
         self.hc.derive.deriving
             && (t & heap::TIER1_VAL) != 0
-            && self.fast_const(n).is_some_and(|fc| fc.native_op.is_some())
+            && self.fast_const(n).is_some_and(|fc| fc.native_op().is_some())
     }
 
     #[inline]
@@ -756,7 +756,7 @@ impl Kernel {
         if self.h_held(t, n) {
             return Ok(t);
         }
-        let native = self.fast_const(n).is_some_and(|fc| fc.native_op.is_some());
+        let native = self.fast_const(n).is_some_and(|fc| fc.native_op().is_some());
         let root = self.h_root(params, us);
         let args = self.h_args_of(t);
         hc_count!(Counter::Unfold);
@@ -885,7 +885,7 @@ impl Kernel {
                 && n == self.hc_names().nat_beq
                 && self
                     .fast_const(n)
-                    .is_some_and(|fc| fc.native_op == Some(NatOp::Beq))
+                    .is_some_and(|fc| fc.native_op() == Some(NatOp::Beq))
             {
                 let a = unsafe { *self.hc.args.add(s as usize) };
                 let b = unsafe { *self.hc.args.add(s as usize + 1) };
@@ -921,7 +921,7 @@ impl Kernel {
         matches!(self.h_node(v), Nat(_))
             || matches!(self.h_node(v), Const(k, _) if k == names.yes || k == names.no)
             || matches!(self.h_node(self.h_head(v)), Const(k, _)
-                if self.fast_const(k).is_some_and(|fc| fc.flags & FLAG_HAS_VALUE == 0))
+                if self.fast_const(k).is_some_and(|fc| fc.flags() & FLAG_HAS_VALUE == 0))
     }
 
     // -----------------------------------------------------------------------
@@ -1029,7 +1029,7 @@ impl Kernel {
         if len != 2 || ((names.nat_op_bloom >> (n.raw() & 63)) & 1) == 0 {
             return Ok(None);
         }
-        let Some(op) = self.fast_const(n).and_then(|fc| fc.native_op) else {
+        let Some(op) = self.fast_const(n).and_then(|fc| fc.native_op()) else {
             return Ok(None);
         };
         let (a, b) = (self.h_slice(v)[0], self.h_slice(v)[1]);

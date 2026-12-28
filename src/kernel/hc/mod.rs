@@ -4668,7 +4668,7 @@ impl Kernel {
     #[inline]
     fn h_ctor(&mut self, n: Name) -> Option<Ctor> {
         let fc = self.fast_const(n)?;
-        if fc.flags & (FLAG_HAS_VALUE | FLAG_INDUCTIVE) != 0 {
+        if fc.flags() & (FLAG_HAS_VALUE | FLAG_INDUCTIVE) != 0 {
             return None;
         }
         if let Some(&c) = lookup!("ctors", CtorsHit, CtorsMiss, self.hc.ctors, &n) {
@@ -4681,7 +4681,7 @@ impl Kernel {
 
     fn h_ctor_uncached(&self, n: Name) -> Option<Ctor> {
         let fc = self.fast_const(n)?;
-        if fc.flags & (FLAG_HAS_VALUE | FLAG_INDUCTIVE) != 0 {
+        if fc.flags() & (FLAG_HAS_VALUE | FLAG_INDUCTIVE) != 0 {
             return None;
         }
         let mut ty = fc.ty?;
@@ -4726,10 +4726,10 @@ impl Kernel {
     #[inline]
     fn h_unfoldable(&self, n: Name) -> Option<(ExprId, Params, u32)> {
         let fc = self.fast_const(n)?;
-        if fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL) != 0 {
+        if fc.flags() & (FLAG_UNSAFE | FLAG_PARTIAL) != 0 {
             return None;
         }
-        Some((fc.value?, fc.params, fc.height))
+        Some((fc.value?, fc.params, fc.height()))
     }
 
     /// Diagnostics: a short rendering of a value.

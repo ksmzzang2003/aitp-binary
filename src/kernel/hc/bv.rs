@@ -366,7 +366,7 @@ impl Kernel {
             .is_some_and(|(spec, _, _)| {
                 self.local_fast
                     .get(Name::new(spec).raw() as usize)
-                    .is_some_and(|fc| fc.bv_op == code)
+                    .is_some_and(|fc| fc.bv_op() == code)
             })
     }
 
@@ -401,7 +401,7 @@ impl Kernel {
         if self.bv_bloom[word >> 5][word & 31] & bit == 0 {
             return Ok(None);
         }
-        let Some(code) = self.fast_const(n).map(|fc| fc.bv_op).filter(|c| *c != 0) else {
+        let Some(code) = self.fast_const(n).map(|fc| fc.bv_op()).filter(|c| *c != 0) else {
             return Ok(None);
         };
         let family = code >> 5;

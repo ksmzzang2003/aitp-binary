@@ -489,7 +489,7 @@ impl Kernel {
             && full.is_char_boundary(end)
             && self
                 .fast_const(Name::new(&full[..end]))
-                .is_some_and(|fc| fc.native_op.is_some())
+                .is_some_and(|fc| fc.native_op().is_some())
     }
 
     fn h_fire_derived_checked(
@@ -827,7 +827,7 @@ impl Kernel {
                         Val::Const(n, us) => {
                             if self
                                 .fast_const(n)
-                                .is_some_and(|fc| fc.flags & FLAG_RECURSOR != 0)
+                                .is_some_and(|fc| fc.flags() & FLAG_RECURSOR != 0)
                             {
                                 let rec = self.recursor(n)?;
                                 let major_idx = rec.num_params

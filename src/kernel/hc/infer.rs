@@ -103,10 +103,10 @@ impl Kernel {
             Sort(_) => return Ok(false),
             Const(n, _) => {
                 if let Some(fc) = self.fast_const(n) {
-                    if fc.flags & FLAG_NEVER_PROP != 0 {
+                    if fc.flags() & FLAG_NEVER_PROP != 0 {
                         return Ok(false);
                     }
-                    if fc.prop_arity == 1 {
+                    if fc.prop_arity() == 1 {
                         return Ok(true);
                     }
                 }
@@ -115,13 +115,13 @@ impl Kernel {
                 if let Const(n, _) = self.h_node(f)
                     && let Some(fc) = self.fast_const(n)
                 {
-                    if fc.flags & FLAG_NEVER_PROP != 0 {
-                        if (fc.flags & FLAG_INDUCTIVE) != 0
-                            || (fc.prop_arity != 0 && len < u32::from(fc.prop_arity))
+                    if fc.flags() & FLAG_NEVER_PROP != 0 {
+                        if (fc.flags() & FLAG_INDUCTIVE) != 0
+                            || (fc.prop_arity() != 0 && len < u32::from(fc.prop_arity()))
                         {
                             return Ok(false);
                         }
-                    } else if fc.prop_arity != 0 && len + 1 == u32::from(fc.prop_arity) {
+                    } else if fc.prop_arity() != 0 && len + 1 == u32::from(fc.prop_arity()) {
                         return Ok(true);
                     }
                 }
@@ -303,8 +303,8 @@ impl Kernel {
 
     pub(super) fn h_const_type(&mut self, n: Name, us: Levels) -> R<V> {
         let Some(fc) = self.fast_const(n) else { stop!() };
-        if ((fc.flags & FLAG_UNSAFE) != 0 && !self.allow_unsafe)
-            || ((fc.flags & FLAG_PARTIAL) != 0 && !self.allow_partial)
+        if ((fc.flags() & FLAG_UNSAFE) != 0 && !self.allow_unsafe)
+            || ((fc.flags() & FLAG_PARTIAL) != 0 && !self.allow_partial)
             || fc.params.len() != us.len()
         {
             stop!();
