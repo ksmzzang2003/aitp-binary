@@ -225,9 +225,11 @@ impl Binding {
     }
 }
 
-/// Arguments kept on the stack when there are few.
+/// Arguments kept on the stack when there are few. The inline slots past
+/// `len` are uninitialized: zeroing 64 B on every construction was visible
+/// in profiles, and only `..len` is ever read.
 struct Args {
-    inline: [V; 16],
+    inline: [std::mem::MaybeUninit<V>; 16],
     len: usize,
     heap: Vec<V>,
 }
@@ -235,7 +237,7 @@ struct Args {
 impl Args {
     fn new() -> Self {
         Self {
-            inline: [0; 16],
+            inline: [std::mem::MaybeUninit::uninit(); 16],
             len: 0,
             heap: Vec::new(),
         }
@@ -243,7 +245,15 @@ impl Args {
     fn from_slice(xs: &[V]) -> Self {
         let mut a = Self::new();
         if xs.len() <= 16 {
-            a.inline[..xs.len()].copy_from_slice(xs);
+            // SAFETY: `MaybeUninit<V>` has `V`'s layout; the copy writes
+            // exactly the slots `len` then claims.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    xs.as_ptr(),
+                    a.inline.as_mut_ptr().cast::<V>(),
+                    xs.len(),
+                );
+            }
         } else {
             a.heap.extend_from_slice(xs);
         }
@@ -252,10 +262,14 @@ impl Args {
     }
     fn push(&mut self, x: V) {
         if self.len < 16 {
-            self.inline[self.len] = x;
+            self.inline[self.len].write(x);
         } else {
             if self.len == 16 {
-                self.heap.extend_from_slice(&self.inline);
+                // SAFETY: all 16 inline slots are written at this point.
+                let inline = unsafe {
+                    std::slice::from_raw_parts(self.inline.as_ptr().cast::<V>(), 16)
+                };
+                self.heap.extend_from_slice(inline);
             }
             self.heap.push(x);
         }
@@ -263,14 +277,20 @@ impl Args {
     }
     fn as_slice(&self) -> &[V] {
         if self.len <= 16 {
-            &self.inline[..self.len]
+            // SAFETY: slots `..len` were written by `push`/`from_slice`.
+            unsafe {
+                std::slice::from_raw_parts(self.inline.as_ptr().cast::<V>(), self.len)
+            }
         } else {
             &self.heap
         }
     }
     fn as_mut_slice(&mut self) -> &mut [V] {
         if self.len <= 16 {
-            &mut self.inline[..self.len]
+            // SAFETY: as `as_slice`, with `&mut self`.
+            unsafe {
+                std::slice::from_raw_parts_mut(self.inline.as_mut_ptr().cast::<V>(), self.len)
+            }
         } else {
             &mut self.heap
         }
@@ -1301,6 +1321,10 @@ pub(super) struct Hc {
     /// keeps every hit exact. It lives in `Hc` so an own-heap swap
     /// carries the cache that matches its heap.
     anc_cache: Box<[u64; 8192]>,
+    /// The `anc_cache` clear epoch, in bits 59..64 of the key word (row
+    /// ids are 27 bits, so `env << 32` leaves those bits free); clearing
+    /// bumps it instead of filling 64 KiB on every heap reset.
+    anc_epoch: u64,
     univ_done: SubCache,
     levels_done: SubCache,
     univ_eq: HashMap<(Univ, Univ), bool>,
@@ -1438,6 +1462,7 @@ impl Hc {
             equal1: EqualMap::new(),
             checked_binders: heap::SideMap::default(),
             anc_cache: vec![0u64; 8192].into_boxed_slice().try_into().unwrap(),
+            anc_epoch: 1 << 59,
             unit_like: crate::hash::HashMap::default(),
             univ_done: SubCache::new(sub_bits),
             levels_done: SubCache::new(sub_bits),
@@ -1492,6 +1517,14 @@ impl Hc {
         }
     }
 
+    fn clear_anc(&mut self) {
+        self.anc_epoch = self.anc_epoch.wrapping_add(1 << 59);
+        if self.anc_epoch & (0x1F << 59) == 0 {
+            self.anc_cache.fill(0);
+            self.anc_epoch = 1 << 59;
+        }
+    }
+
     /// Forget all caches of the heap's values (full Tier 0 + Tier 1 reset).
     fn forget(&mut self, persist_rules: bool) {
         observe!(attr::update(|s| {
@@ -1500,7 +1533,7 @@ impl Hc {
         #[cfg(feature = "profile")]
         crate::profiler::count(crate::profiler::Counter::HcClear, 1);
         self.eval.clear();
-        self.anc_cache.fill(0);
+        self.clear_anc();
         clear_or_shrink(&mut self.replaced, 16384);
         self.equal0.clear_or_shrink(65536);
         self.equal1.clear_or_shrink(32768);
@@ -1528,7 +1561,7 @@ impl Hc {
     /// Forget only Tier 1 (open) caches, preserving Tier 0 closed facts.
     fn forget_tier1(&mut self) {
         self.eval.clear_tier1();
-        self.anc_cache.fill(0);
+        self.clear_anc();
         clear_or_shrink(&mut self.replaced, 16384);
         self.equal1.clear_or_shrink(65536);
         self.checked_binders.clear(16384);
@@ -1544,7 +1577,7 @@ impl Hc {
     #[cold]
     #[inline(never)]
     pub(super) fn rollback_tier1(&mut self, v1_mark: V, a1_mark: u32, r1_mark: Env) {
-        self.anc_cache.fill(0);
+        self.clear_anc();
         self.eval.clear_tier1_above(v1_mark, r1_mark);
         self.equal1.retain_below(v1_mark, 65536);
         clear_or_shrink(&mut self.replaced, 16384);
@@ -1584,7 +1617,7 @@ impl Hc {
     /// Reset only Tier 1 and drop `eval` entries above `floor`, keeping 100% of
     /// Tier 0 closed values, memos, types, WHNFs, and equalities intact.
     pub(super) fn clear_tier1_above(&mut self, floor: usize) {
-        self.anc_cache.fill(0);
+        self.clear_anc();
         self.eval.clear_tier1_and_above(floor as u32);
         clear_or_shrink(&mut self.replaced, 16384);
         self.equal1.clear_or_shrink(65536);
@@ -1601,7 +1634,7 @@ impl Hc {
             && self.heap.rows1 == heap::TIER1_ROW
         {
             self.eval.clear();
-            self.anc_cache.fill(0);
+            self.clear_anc();
             self.derive.clear();
             return;
         }
@@ -4086,7 +4119,8 @@ impl Kernel {
         // shallower `h_slot` callers are not taxed. `env` is nonzero
         // here, so a cleared entry's zero key never matches, and only
         // successful walks are inserted, so a hit's slot is nonzero.
-        let key = (u64::from(env) << 32) | u64::from(n);
+        debug_assert!(env < 1 << 27);
+        let key = (u64::from(env) << 32) | u64::from(n) | self.hc.anc_epoch;
         let idx = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize) & 4095;
         if self.hc.anc_cache[idx * 2] == key {
             return Ok(self.hc.anc_cache[idx * 2 + 1] as u32);
