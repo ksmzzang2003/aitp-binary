@@ -1508,7 +1508,7 @@ fn check_parallel_inner(
                                     drop(old);
                                     None
                                 } else {
-                                    old.map(|mut k| k.take_hc_storage())
+                                    old.map(|k| k.into_hc_storage())
                                 };
                                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
                                 {
@@ -1523,11 +1523,11 @@ fn check_parallel_inner(
                                         }
                                     }
                                 }
-                                let mut fresh = Kernel::from_seed(&seed, Some(WORKER_RECURSION));
-                                if let Some(storage) = storage {
-                                    fresh.reuse_hc_storage(storage);
-                                }
-                                kernel = Some(fresh);
+                                kernel = Some(Kernel::from_seed_reusing(
+                                    &seed,
+                                    Some(WORKER_RECURSION),
+                                    storage,
+                                ));
                             }
                             let kernel = kernel.as_mut().expect("worker kernel");
                             if descent {
@@ -1685,9 +1685,12 @@ fn check_parallel_inner(
                 since_renewal += 1;
                 if since_renewal > RENEWAL {
                     since_renewal = 0;
-                    let storage = kernel.take_hc_storage();
-                    kernel = Kernel::from_seed(&seed, Some(WORKER_RECURSION));
-                    kernel.reuse_hc_storage(storage);
+                    let storage = kernel.into_hc_storage();
+                    kernel = Kernel::from_seed_reusing(
+                        &seed,
+                        Some(WORKER_RECURSION),
+                        Some(storage),
+                    );
                 }
                 kernel.set_line(tasks[index].line);
                 match kernel.check_task(&tasks[index]) {

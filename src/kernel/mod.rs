@@ -2937,26 +2937,40 @@ impl Kernel {
     }
 
     /// The hash-consed checker's memory, to hand to the kernel that
-    /// replaces this one on the same thread.
-    pub(crate) fn take_hc_storage(&mut self) -> HcStorage {
+    /// replaces this one on the same thread. Consuming `self` moves the
+    /// heap out directly: `mem::take` first built a whole default heap
+    /// (seven slab mappings, the ancestor cache, the derive state) only
+    /// to drop it with the replaced kernel, on every renewal.
+    pub(crate) fn into_hc_storage(mut self) -> HcStorage {
         // The replacement kernel starts with a fresh overlay at `session_start`,
         // so invalidate any cached values/masks referencing overlay `ExprId`s.
         self.clear_hc_above(self.session_start);
-        HcStorage(std::mem::take(&mut self.hc))
-    }
-
-    /// Check with the memory of a kernel this one replaces.
-    pub(crate) fn reuse_hc_storage(&mut self, storage: HcStorage) {
-        self.hc = hc::Hc::reuse(storage.0);
-        self.hc.set_overlay_floor(self.session_start);
+        let Self { hc, .. } = self;
+        HcStorage(hc)
     }
 
     /// A kernel for checking deferred declarations on this thread, in a
     /// session (`session`).
     pub fn from_seed(seed: &Seed, recursion_limit: Option<usize>) -> Self {
+        Self::from_seed_reusing(seed, recursion_limit, None)
+    }
+
+    /// [`Self::from_seed`], checking with the memory of a kernel this one
+    /// replaces when `storage` is given. Building a fresh heap first and
+    /// swapping the reused one in (the old renewal path) mapped and
+    /// unmapped seven slabs and zeroed the ancestor/derive tables only
+    /// to drop them unused, on every renewal.
+    pub(crate) fn from_seed_reusing(
+        seed: &Seed,
+        recursion_limit: Option<usize>,
+        storage: Option<HcStorage>,
+    ) -> Self {
         seed.tables.adopt();
         let session_start = seed.arena.checkpoint();
-        let mut hc = hc::Hc::with_limits(seed.heap_limit, seed.open_limit);
+        let mut hc = match storage {
+            Some(storage) => hc::Hc::reuse(storage.0),
+            None => hc::Hc::with_limits(seed.heap_limit, seed.open_limit),
+        };
         hc.set_overlay_floor(session_start);
         Self {
             session: session_nodes() > 0,
