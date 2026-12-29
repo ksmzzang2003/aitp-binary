@@ -528,7 +528,6 @@ impl ParamSet {
     }
 }
 
-#[derive(Default)]
 pub struct Kernel {
     unsafe_constants: Arc<HashSet<Name>>,
     partial_constants: Arc<HashSet<Name>>,
@@ -697,7 +696,118 @@ pub struct Kernel {
     lbin_suppress: u32,
 }
 
+impl Default for Kernel {
+    fn default() -> Self {
+        Self::blank(hc::Hc::new())
+    }
+}
+
 impl Kernel {
+    /// A kernel with every field default except the hash-consed heap.
+    /// `from_seed` supplies its own heap; deriving it through
+    /// `..Self::default()` first built (and dropped) a whole default
+    /// heap: seven slab mappings, the ancestor cache, and the derive
+    /// state, on every worker start and renewal.
+    fn blank(hc: hc::Hc) -> Self {
+        Self {
+            unsafe_constants: Default::default(),
+            partial_constants: Default::default(),
+            allow_unsafe: Default::default(),
+            allow_partial: Default::default(),
+            arena: Default::default(),
+            env: Default::default(),
+            env_len: Default::default(),
+            fast_consts: Default::default(),
+            local_fast: Default::default(),
+            params: Default::default(),
+            fuel: Default::default(),
+            erase_decidable: Default::default(),
+            erased_whnf_cache: Default::default(),
+            erased_cheap_cache: Default::default(),
+            canonical_nat: Default::default(),
+            verified_nat_ops: Default::default(),
+            bv_bloom: Default::default(),
+            bv_variants: Default::default(),
+            bv_ofnat_mask: Default::default(),
+            native_cache: Default::default(),
+            fuel_limit: Default::default(),
+            locals: Default::default(),
+            limit_hit: Default::default(),
+            let_bound_cache: Default::default(),
+            failed_probes: Default::default(),
+            heights: Default::default(),
+            cheap_whnf_cache: Default::default(),
+            defeq_cache: Default::default(),
+            congruence_failures: Default::default(),
+            exhausted_defeq: Default::default(),
+            whnf_cache: Default::default(),
+            instantiate_cache: Default::default(),
+            lift_cache: Default::default(),
+            level_cache: Default::default(),
+            materialize_cache: Default::default(),
+            scoped_infer_cache: Default::default(),
+            loose_mask_cache: Default::default(),
+            infer_cache: Default::default(),
+            contexts: Default::default(),
+            eval_kinds: Default::default(),
+            eval_steps: Default::default(),
+            diag_repeats: Default::default(),
+            diag_ticks: Default::default(),
+            diag_limit_reported: Default::default(),
+            probe_depth_limit: Default::default(),
+            session_start: Default::default(),
+            session: Default::default(),
+            session_caches: Default::default(),
+            params_id: Default::default(),
+            hc,
+            fast_eval: Default::default(),
+            fast_eval_open: Default::default(),
+            in_fast_eval: Default::default(),
+            hc_high: Default::default(),
+            infer_only: Default::default(),
+            infer_only_cache: Default::default(),
+            scoped_infer_only_cache: Default::default(),
+            defer: Default::default(),
+            tasks: Default::default(),
+            deferred_fast_defs: Default::default(),
+            line: Default::default(),
+            next_order: Default::default(),
+            order_limit: Default::default(),
+            fc_cache: Default::default(),
+            recursion_limit: Default::default(),
+            core_whnf_cache: Default::default(),
+            local_theorem_values: Default::default(),
+            susz_ctx: Default::default(),
+            ndjson_ctx: Default::default(),
+            level_param_terms: Default::default(),
+            fixed_levels: Default::default(),
+            eval_fuel: Default::default(),
+            decisions: Default::default(),
+            refuted_closed: Default::default(),
+            proof_fields: Default::default(),
+            local_proof_fields: Default::default(),
+            mentions_stack: Default::default(),
+            mentions_seen: Default::default(),
+            rewrite_cache: Default::default(),
+            evaluating_operands: Default::default(),
+            eval_constructors: Default::default(),
+            eval_constructor_names: Default::default(),
+            referenced_names: Default::default(),
+            long_edge_bits: Default::default(),
+            quotients: Default::default(),
+            pinned_nodes: Default::default(),
+            structures: Default::default(),
+            ctor_structures: Default::default(),
+            recursors: Default::default(),
+            inductives: Default::default(),
+            inductive_infos: Default::default(),
+            format_v32: Default::default(),
+            lbin_recorder: Default::default(),
+            lbin_suppress: Default::default(),
+        }
+    }
+
+
     pub(crate) fn set_format_v32(&mut self, v32: bool) {
         self.format_v32 = v32;
     }
@@ -2873,8 +2983,7 @@ impl Kernel {
             susz_ctx: seed.susz_ctx.clone(),
             ndjson_ctx: seed.ndjson_ctx.clone(),
             recursion_limit,
-            hc,
-            ..Self::default()
+            ..Self::blank(hc)
         }
     }
 

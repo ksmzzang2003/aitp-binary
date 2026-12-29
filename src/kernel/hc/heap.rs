@@ -153,6 +153,8 @@ impl<T> Drop for Slab<T> {
 pub(super) struct SideMap {
     entries: Vec<u64>,
     len: usize,
+    /// Occupied slot positions, as in `EqualMap::dirty`.
+    dirty: Vec<u32>,
 }
 
 impl SideMap {
@@ -194,6 +196,7 @@ impl SideMap {
             let e = unsafe { *self.entries.get_unchecked(at) };
             if e == 0 {
                 self.len += 1;
+                self.dirty.push(at as u32);
                 unsafe {
                     *self.entries.get_unchecked_mut(at) = u64::from(key) << 32 | u64::from(word);
                 }
@@ -215,6 +218,7 @@ impl SideMap {
         let size = (self.entries.len() * 2).max(256);
         let old = std::mem::replace(&mut self.entries, super::zeroed_table(size));
         let mask = size - 1;
+        self.dirty.clear();
         for e in old {
             if e != 0 {
                 let mut at = self.slot((e >> 32) as u32);
@@ -222,6 +226,7 @@ impl SideMap {
                     at = (at + 1) & mask;
                 }
                 self.entries[at] = e;
+                self.dirty.push(at as u32);
             }
         }
     }
@@ -235,9 +240,21 @@ impl SideMap {
         if self.entries.len() > max_slots && max_slots >= 1024 {
             self.entries = Vec::new();
             self.len = 0;
+            self.dirty.clear();
+            if self.dirty.capacity() > max_slots {
+                self.dirty = Vec::new();
+            }
         } else if self.len != 0 {
-            self.entries.fill(0);
+            if self.dirty.len() * 4 < self.entries.len() {
+                for &at in &self.dirty {
+                    // SAFETY: `at` was an occupied slot of this table.
+                    unsafe { *self.entries.get_unchecked_mut(at as usize) = 0 };
+                }
+            } else {
+                self.entries.fill(0);
+            }
             self.len = 0;
+            self.dirty.clear();
         }
     }
 }

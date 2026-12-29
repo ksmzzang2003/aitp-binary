@@ -751,6 +751,10 @@ struct EqualMap {
     entries: Vec<u64>,
     len: usize,
     shift: u32,
+    /// Positions of the occupied slots (`dirty.len() == len`), so a clear
+    /// of a sparse table zeroes only those instead of filling the whole
+    /// table, which is sized by a past peak.
+    dirty: Vec<u32>,
 }
 
 impl EqualMap {
@@ -759,6 +763,7 @@ impl EqualMap {
             entries: Vec::new(),
             len: 0,
             shift: 0,
+            dirty: Vec::new(),
         }
     }
 
@@ -801,6 +806,7 @@ impl EqualMap {
         let shift = 64 - cap.trailing_zeros();
         let mask = cap - 1;
         let mut next = zeroed_table(cap);
+        self.dirty.clear();
         for &e in &self.entries {
             if e == 0 {
                 continue;
@@ -811,6 +817,7 @@ impl EqualMap {
                 pos = (pos + 1) & mask;
             }
             unsafe { *next.get_unchecked_mut(pos) = e };
+            self.dirty.push(pos as u32);
         }
         self.entries = next;
         self.shift = shift;
@@ -832,6 +839,7 @@ impl EqualMap {
             if cur == 0 {
                 *slot = entry;
                 self.len += 1;
+                self.dirty.push(pos as u32);
                 return;
             }
             if (cur & !1) == key {
@@ -847,9 +855,23 @@ impl EqualMap {
             self.entries = Vec::new();
             self.len = 0;
             self.shift = 0;
+            self.dirty.clear();
+            if self.dirty.capacity() > max_cap {
+                self.dirty = Vec::new();
+            }
         } else if self.len != 0 {
-            self.entries.fill(0);
+            // Scattered zeroes only win while the table is sparse; a
+            // dense one is cheaper to fill sequentially.
+            if self.dirty.len() * 4 < self.entries.len() {
+                for &pos in &self.dirty {
+                    // SAFETY: `pos` was an occupied slot of this table.
+                    unsafe { *self.entries.get_unchecked_mut(pos as usize) = 0 };
+                }
+            } else {
+                self.entries.fill(0);
+            }
             self.len = 0;
+            self.dirty.clear();
         }
     }
 
@@ -862,6 +884,7 @@ impl EqualMap {
             if self.entries.len() > max_idle_cap {
                 self.entries = Vec::new();
                 self.shift = 0;
+                self.dirty.clear();
             }
             return;
         }
@@ -882,6 +905,7 @@ impl EqualMap {
         let shift = 64 - cap.trailing_zeros();
         let mask = cap - 1;
         let mut next = zeroed_table(cap);
+        self.dirty.clear();
         for &e in &self.entries {
             if e != 0 {
                 let hi = (e as u32) >> 1;
@@ -892,6 +916,7 @@ impl EqualMap {
                         pos = (pos + 1) & mask;
                     }
                     unsafe { *next.get_unchecked_mut(pos) = e };
+                    self.dirty.push(pos as u32);
                 }
             }
         }
