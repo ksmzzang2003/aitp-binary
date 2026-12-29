@@ -1190,8 +1190,10 @@ pub(super) fn heap_limit_for(arena_nodes: usize, threads: usize) -> usize {
             // them costs instructions but no time, since more of it stays in
             // the caches: against 560,000, 100,000 runs 5-8 % more
             // instructions (std, cedar, con-leche) in the same time and
-            // 150-200 MiB less. Below that the time grows as well.
-            100_000
+            // 150-200 MiB less. 70,000 (pluplu-binary transplant sweep,
+            // 2026-12-29) cut peak RSS a further ~20 MiB on init/std and
+            // ~23 MiB on mathlib.susz at the same wall time within noise.
+            70_000
         } else if arena_nodes < 8_000_000 {
             202_000
         } else if arena_nodes < 13_500_000 {

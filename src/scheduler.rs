@@ -1252,7 +1252,7 @@ fn check_parallel_inner(
                         } else {
                             (*sweep_count & 7) == 0
                         };
-                        if *sweep_count % 32 == 0 {
+                        if *sweep_count % 4 == 0 {
                             seed.evict_name_text();
                             // SAFETY: `tasks` is alive and only read.
                             unsafe { task_pages.evict() };
