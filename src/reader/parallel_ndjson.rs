@@ -790,6 +790,59 @@ fn probe_last_ie_in(file: &File, data_start: u64, file_len: u64) -> (Option<u32>
     (last_ie, last_in)
 }
 
+fn probe_first_ie_in_slice(bytes: &[u8], chunk_start: u64, chunk_end: u64) -> (Option<u32>, Option<u32>) {
+    let start = chunk_start as usize;
+    let probe_len = ((chunk_end - chunk_start) as usize).min(64 * 1024);
+    let buf = &bytes[start..start + probe_len];
+    let mut first_ie = None;
+    let mut first_in = None;
+    let mut pos = 0usize;
+    while pos < buf.len() && (first_ie.is_none() || first_in.is_none()) {
+        let rel = simd::find_newline(&buf[pos..]).unwrap_or(buf.len() - pos);
+        let mut line = &buf[pos..pos + rel];
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        if first_ie.is_none() {
+            first_ie = extract_ie_from_line(line);
+        }
+        if first_in.is_none() {
+            first_in = extract_in_from_line(line);
+        }
+        pos += rel + 1;
+    }
+    (first_ie, first_in)
+}
+
+fn probe_last_ie_in_slice(bytes: &[u8], data_start: u64, file_len: u64) -> (Option<u32>, Option<u32>) {
+    let probe_len = ((file_len - data_start) as usize).min(512 * 1024);
+    let buf = &bytes[file_len as usize - probe_len..file_len as usize];
+    let mut last_ie = None;
+    let mut last_in = None;
+    let mut end = buf.len();
+    while end > 0 && (last_ie.is_none() || last_in.is_none()) {
+        while end > 0 && (buf[end - 1] == b'\n' || buf[end - 1] == b'\r') {
+            end -= 1;
+        }
+        if end == 0 {
+            break;
+        }
+        let mut line_start = end;
+        while line_start > 0 && buf[line_start - 1] != b'\n' {
+            line_start -= 1;
+        }
+        let line = &buf[line_start..end];
+        if last_ie.is_none() {
+            last_ie = extract_ie_from_line(line);
+        }
+        if last_in.is_none() {
+            last_in = extract_in_from_line(line);
+        }
+        end = line_start;
+    }
+    (last_ie, last_in)
+}
+
 macro_rules! push_pair_direct {
     ($cursor:expr, $id:expr, $tag:expr, $a:expr, $b:expr) => {{
         let id: u32 = $id;
@@ -2628,6 +2681,25 @@ fn align_to_newline(file: &File, approx: u64, end: u64) -> Option<u64> {
     Some(end)
 }
 
+fn align_to_newline_slice(bytes: &[u8], approx: u64, end: u64) -> Option<u64> {
+    if approx >= end {
+        return Some(end);
+    }
+    let start = approx as usize;
+    // Lines are short; cap the search window as the read_at version's
+    // 4 KiB blocks would find a newline in the first block almost always,
+    // but keep scanning in windows for pathological long lines.
+    let mut pos = start;
+    while pos < end as usize {
+        let hi = (pos + 4096).min(end as usize);
+        if let Some(rel) = simd::find_newline(&bytes[pos..hi]) {
+            return Some((pos + rel + 1) as u64);
+        }
+        pos = hi;
+    }
+    Some(end)
+}
+
 #[inline]
 fn mark_inductive_names(data: &Value, needed: &[AtomicU8]) {
     let mark = |v: &Value| {
@@ -2727,8 +2799,27 @@ fn load_parallel_file_with(
     crate::arena::interner::set_workers(workers);
     let data_len = file_len - data_start;
 
+    // Map first so the boundary probes below read slices instead of
+    // issuing serial `read_at` copies (tail probe, per-boundary align,
+    // per-chunk head probes); the pages they fault are the ones the scan
+    // is about to read anyway. `read_at` remains the fallback.
+    let mapped = if use_mmap {
+        MappedFile::map(file, file_len)
+    } else {
+        None
+    };
+    let mapped_bytes = mapped.as_ref().map(|m| m.as_slice());
+    if let Some(m) = &mapped {
+        // The probes touch scattered pages; sequential readahead would
+        // fault in megabytes around each. Random advice until the scan.
+        m.advise(1); // MADV_RANDOM
+    }
+
     // Probe `total_ie` and `total_in` from the tail of the file.
-    let (Some(last_ie), Some(last_in)) = probe_last_ie_in(file, data_start, file_len) else {
+    let (Some(last_ie), Some(last_in)) = (match mapped_bytes {
+        Some(bytes) => probe_last_ie_in_slice(bytes, data_start, file_len),
+        None => probe_last_ie_in(file, data_start, file_len),
+    }) else {
         return Ok(None);
     };
     let total_ie = (last_ie as usize) + 1;
@@ -2739,8 +2830,14 @@ fn load_parallel_file_with(
 
     // Build tail-shrinking chunk boundaries (~40 MB early -> ~12 MB mid -> ~4 MB tail)
     // to keep chunk allocation overhead small while preventing LP-E tail stragglers.
-    let mut raw_bounds = Vec::with_capacity(320);
-    raw_bounds.push(data_start);
+    // Approximate boundaries first (pure arithmetic on the approximate
+    // offsets), then align each to a line start and probe each chunk's
+    // first `(ie, in)` in parallel in one scope: aligning serially is a
+    // chain of first-touch page faults on scattered input pages, which
+    // dominated the whole probe segment whenever those pages were not
+    // already resident.
+    let mut approx_bounds = Vec::with_capacity(320);
+    approx_bounds.push(data_start);
     let mut cur_off = data_start;
     while cur_off < file_len {
         let frac = ((cur_off - data_start) as f64) / (data_len.max(1) as f64);
@@ -2757,35 +2854,66 @@ fn load_parallel_file_with(
         if approx >= file_len {
             break;
         }
-        let Some(p) = align_to_newline(file, approx, file_len) else {
-            return Ok(None);
-        };
-        if p > *raw_bounds.last().unwrap() && p < file_len {
-            raw_bounds.push(p);
-            cur_off = p;
-        } else {
-            break;
-        }
+        approx_bounds.push(approx);
+        cur_off = approx;
     }
-    raw_bounds.push(file_len);
+    approx_bounds.push(file_len);
 
-    // Probe each chunk's first `(ie, in)` in parallel.
-    let n_raw = raw_bounds.len() - 1;
+    let n_raw = approx_bounds.len() - 1;
+    let raw_bounds: Vec<std::sync::atomic::AtomicU64> = approx_bounds
+        .iter()
+        .map(|&b| std::sync::atomic::AtomicU64::new(b))
+        .collect();
+    let align_failed = AtomicU8::new(0);
     let mut probed: Vec<(Option<u32>, Option<u32>)> = vec![(None, None); n_raw];
     let probed_ptr = probed.as_mut_ptr() as usize;
     let next_p = AtomicUsize::new(0);
+    let next_probe = AtomicUsize::new(0);
+    let n_probe_workers = workers.min(n_raw.max(1));
+    let barrier = std::sync::Barrier::new(n_probe_workers);
     std::thread::scope(|scope| {
-        for _ in 0..workers.min(n_raw.max(1)) {
+        for _ in 0..n_probe_workers {
+            let approx_bounds = &approx_bounds;
             let raw_bounds = &raw_bounds;
+            let align_failed = &align_failed;
             let next_p = &next_p;
+            let next_probe = &next_probe;
+            let barrier = &barrier;
             scope.spawn(move || {
                 crate::sampler::register();
+                // Align interior boundaries in parallel.
                 loop {
                     let i = next_p.fetch_add(1, Ordering::Relaxed);
+                    if i + 1 >= approx_bounds.len() - 1 {
+                        break;
+                    }
+                    let approx = approx_bounds[i + 1];
+                    let aligned = match mapped_bytes {
+                        Some(bytes) => align_to_newline_slice(bytes, approx, file_len),
+                        None => align_to_newline(file, approx, file_len),
+                    };
+                    match aligned {
+                        Some(p) => raw_bounds[i + 1].store(p, Ordering::Relaxed),
+                        None => align_failed.store(1, Ordering::Relaxed),
+                    }
+                }
+                barrier.wait();
+                // Probe each chunk's first `(ie, in)` in parallel.
+                loop {
+                    let i = next_probe.fetch_add(1, Ordering::Relaxed);
                     if i >= n_raw {
                         break;
                     }
-                    let pair = probe_first_ie_in(file, raw_bounds[i], raw_bounds[i + 1]);
+                    let start = raw_bounds[i].load(Ordering::Relaxed);
+                    let end = raw_bounds[i + 1].load(Ordering::Relaxed);
+                    let pair = if end > start {
+                        match mapped_bytes {
+                            Some(bytes) => probe_first_ie_in_slice(bytes, start, end),
+                            None => probe_first_ie_in(file, start, end),
+                        }
+                    } else {
+                        (None, None)
+                    };
                     unsafe {
                         *(probed_ptr as *mut (Option<u32>, Option<u32>)).add(i) = pair;
                     }
@@ -2793,7 +2921,16 @@ fn load_parallel_file_with(
             });
         }
     });
-
+    if align_failed.load(Ordering::Relaxed) != 0 {
+        return Ok(None);
+    }
+    let raw_bounds: Vec<u64> = raw_bounds
+        .iter()
+        .map(|b| b.load(Ordering::Relaxed))
+        .collect();
+    if let Some(m) = &mapped {
+        m.advise(2); // MADV_SEQUENTIAL for the scan
+    }
     let mut bounds: Vec<u64> = Vec::with_capacity(n_raw + 1);
     let mut ie_starts: Vec<usize> = Vec::with_capacity(n_raw + 1);
     let mut in_starts: Vec<u32> = Vec::with_capacity(n_raw + 1);
@@ -2806,7 +2943,8 @@ fn load_parallel_file_with(
     for i in 1..n_raw {
         if let (Some(ie), Some(in_id)) = probed[i] {
             let ie_u = ie as usize;
-            if ie_u > *ie_starts.last().unwrap()
+            if raw_bounds[i] > *bounds.last().unwrap()
+                && ie_u > *ie_starts.last().unwrap()
                 && ie_u < total_ie
                 && in_id > *in_starts.last().unwrap()
                 && (in_id as usize) < total_in
@@ -2822,11 +2960,6 @@ fn load_parallel_file_with(
     in_starts.push(total_in as u32);
 
     let num_chunks = bounds.len() - 1;
-    let mapped = if use_mmap {
-        MappedFile::map(file, file_len)
-    } else {
-        None
-    };
 
     // Lazy proof blocks: scan every node into a temporary table first, then
     // keep only the nodes shared beyond a single theorem's proof in the arena.

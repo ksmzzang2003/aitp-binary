@@ -159,6 +159,12 @@ impl MappedFile {
         })
     }
 
+    pub(crate) fn advise(&self, advice: i32) {
+        unsafe {
+            let _ = madvise(self.ptr as *mut std::ffi::c_void, self.len, advice);
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }

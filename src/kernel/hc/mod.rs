@@ -415,8 +415,12 @@ fn row_hash(slot: V, parent: Env) -> u32 {
 /// universe-substitution memos bounded instead of growing multi-MB hash tables
 /// per worker.
 struct SubCache {
-    slots: Box<[(u64, u32)]>,
+    /// `(key, value, epoch)`; the epoch occupies the padding the
+    /// `(u64, u32)` pair already paid, so clearing is an epoch bump
+    /// instead of filling up to 256 KiB per cache on every heap reset.
+    slots: Box<[(u64, u32, u32)]>,
     shift: u32,
+    epoch: u32,
     writes: usize,
     #[cfg(feature = "attribution")]
     used: usize,
@@ -427,6 +431,7 @@ impl SubCache {
         Self {
             slots: Box::new([]),
             shift: 64 - bits,
+            epoch: 1,
             writes: 0,
             #[cfg(feature = "attribution")]
             used: 0,
@@ -447,8 +452,8 @@ impl SubCache {
         let key = Self::pack_key(a, sub);
         let p = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> self.shift) as usize;
         // SAFETY: `p < 1 << (64 - shift) == self.slots.len()`.
-        let &(k, v) = unsafe { self.slots.get_unchecked(p) };
-        (k == key).then_some(v)
+        let &(k, v, epoch) = unsafe { self.slots.get_unchecked(p) };
+        (k == key && epoch == self.epoch).then_some(v)
     }
 
     #[inline]
@@ -462,10 +467,10 @@ impl SubCache {
         self.writes += 1;
         #[cfg(feature = "attribution")]
         {
-            self.used += usize::from(self.slots[p].0 == 0);
+            self.used += usize::from(self.slots[p].2 != self.epoch);
         }
         // SAFETY: `p < 1 << (64 - shift) == self.slots.len()`.
-        unsafe { *self.slots.get_unchecked_mut(p) = (key, v) };
+        unsafe { *self.slots.get_unchecked_mut(p) = (key, v, self.epoch) };
     }
 
     fn clear(&mut self) {
@@ -474,8 +479,14 @@ impl SubCache {
             self.used = 0;
         }
         if self.writes != 0 {
-            self.slots.fill((0, 0));
             self.writes = 0;
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                // Wrapped past every live epoch tag: really clear, and
+                // restart at 1 so zeroed slots stay invalid.
+                self.slots.fill((0, 0, 0));
+                self.epoch = 1;
+            }
         }
     }
 
