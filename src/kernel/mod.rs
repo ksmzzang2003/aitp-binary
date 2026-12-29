@@ -878,6 +878,19 @@ impl Kernel {
         self.arena.prefetch_id(id);
     }
 
+    pub(crate) fn prefetch_task_roots(&self, task: &Task) {
+        match &task.kind {
+            TaskKind::Constant { ty, value, .. } => {
+                self.arena.prefetch_id(*ty);
+                if let Some(v) = value {
+                    self.arena.prefetch_id(*v);
+                }
+            }
+            TaskKind::LazyTheorem(b) => self.arena.prefetch_id(b.1),
+            TaskKind::SimpleInductive(s) => self.arena.prefetch_id(s.ty),
+        }
+    }
+
     pub(crate) fn add_lowered(
         &mut self,
         name: Name,

@@ -20,6 +20,16 @@ unsafe extern "C" {
     fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
 }
 
+#[inline(always)]
+pub(crate) fn prefetch_line(ptr: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ptr;
+}
+
 /// Minimum expression count for splitting the arena into RAM-resident
 /// persistent expressions and disk-backed evictable proof-only expressions.
 /// Below this threshold the entire arena stays in anonymous memory, which saves
@@ -3674,7 +3684,10 @@ impl Arena {
     #[inline(always)]
     pub(crate) fn prefetch_id(&self, id: ExprId) {
         let index = id.index();
-        if self.base.is_none() && index < self.nodes.len {
+        if index < self.base_flat_len {
+            prefetch_line(unsafe { self.base_flat.add(index) } as *const u8);
+            prefetch_line(unsafe { self.base_meta_flat.add(index) } as *const u8);
+        } else if self.base.is_none() && index < self.nodes.len {
             #[cfg(target_arch = "x86_64")]
             unsafe {
                 let chunk = *self.nodes.ptrs.get_unchecked(index >> CHUNK_BITS);

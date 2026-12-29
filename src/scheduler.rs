@@ -1538,6 +1538,9 @@ fn check_parallel_inner(
                                 crate::attribution::update(|s| s.path = "duplicate");
                                 span.finish("skipped", kernel.checkpoint(), || kernel.profile_tables());
                             }
+                            if let Some(next_task) = tasks.get(index + 1) {
+                                kernel.prefetch_task_roots(next_task);
+                            }
                             if orig_at(index) < first_fail_idx.load(Relaxed) && !repeated[index] {
                                 let before = cost.as_ref().map(|c| c.read());
                                 kernel.set_line(tasks[index].line);
