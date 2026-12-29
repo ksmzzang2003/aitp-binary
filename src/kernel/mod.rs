@@ -47,19 +47,25 @@ const PROBE_DEPTH: usize = 1 << 15;
 fn reset<T: Default + Resettable>(table: &mut T) {
     if table.capacity() > RESET_CAPACITY {
         *table = T::default();
-    } else {
+    } else if !table.is_empty() {
+        // Clearing an empty table still memsets its control bytes;
+        // most of these tables are empty at most declarations.
         table.clear();
     }
 }
 
 trait Resettable {
     fn capacity(&self) -> usize;
+    fn is_empty(&self) -> bool;
     fn clear(&mut self);
 }
 
 impl<K, V> Resettable for HashMap<K, V> {
     fn capacity(&self) -> usize {
         HashMap::capacity(self)
+    }
+    fn is_empty(&self) -> bool {
+        HashMap::is_empty(self)
     }
     fn clear(&mut self) {
         HashMap::clear(self);
@@ -69,6 +75,9 @@ impl<K, V> Resettable for HashMap<K, V> {
 impl<T> Resettable for HashSet<T> {
     fn capacity(&self) -> usize {
         HashSet::capacity(self)
+    }
+    fn is_empty(&self) -> bool {
+        HashSet::is_empty(self)
     }
     fn clear(&mut self) {
         HashSet::clear(self);
@@ -500,6 +509,9 @@ impl ParamSet {
     const FEW: usize = 16;
 
     fn set(&mut self, params: &[Name]) {
+        if self.0 == params {
+            return;
+        }
         self.0.clear();
         self.0.extend_from_slice(params);
         if params.len() > Self::FEW {

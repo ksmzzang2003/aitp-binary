@@ -2371,7 +2371,7 @@ impl Kernel {
             count(if result.is_ok() { Counter::HcAccept } else { Counter::HcStop }, 1);
             count(Counter::HcSteps, steps);
         }
-        if crate::diag::level() >= crate::diag::BASIC {
+        if self.hc.count_stats {
             STEPS.fetch_add(steps, Relaxed);
             EVAL_HITS.fetch_add(self.hc.eval_hits, Relaxed);
             EVAL_MISSES.fetch_add(self.hc.eval_misses, Relaxed);
@@ -2388,11 +2388,17 @@ impl Kernel {
         }
         match result {
             Ok(()) => {
-                ACCEPTED.fetch_add(1, Relaxed);
+                // Only the diagnostics read these counts; a contended
+                // atomic per declaration is not free at 8 workers.
+                if self.hc.count_stats {
+                    ACCEPTED.fetch_add(1, Relaxed);
+                }
                 true
             }
             Err(Stop) => {
-                STOPPED.fetch_add(1, Relaxed);
+                if self.hc.count_stats {
+                    STOPPED.fetch_add(1, Relaxed);
+                }
                 self.h_reset_after_stop();
                 false
             }
